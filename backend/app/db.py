@@ -1,4 +1,5 @@
 import aiosqlite
+from datetime import datetime, timedelta, UTC
 from typing import List, Optional, Dict, Any
 
 DB_NAME = "silent-chat.db"
@@ -43,14 +44,22 @@ class Database:
                     senderAlias TEXT NOT NULL,
                     recipientAlias TEXT NOT NULL,
                     encryptedContent TEXT NOT NULL,
+                    createdAt TEXT,
                     FOREIGN KEY (messageId) REFERENCES messages (id)
                 )
             ''')
+
+            # Safe migration for existing databases created before createdAt existed
+            cursor = await conn.execute('PRAGMA table_info(files)')
+            cols = {row[1] for row in await cursor.fetchall()}
+            if 'createdAt' not in cols:
+                await conn.execute('ALTER TABLE files ADD COLUMN createdAt TEXT')
             
             # Indexes for performance
             await conn.execute('CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages (recipientAlias)')
             await conn.execute('CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages (serverTimestamp)')
             await conn.execute('CREATE INDEX IF NOT EXISTS idx_files_message ON files (messageId)')
+            await conn.execute('CREATE INDEX IF NOT EXISTS idx_files_created_at ON files (createdAt)')
             
             await conn.commit()
 
@@ -117,12 +126,21 @@ class Database:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
-    async def add_file(self, file_id: str, message_id: int, sender_alias: str, recipient_alias: str, encrypted_content: str):
+    async def add_file(
+        self,
+        file_id: str,
+        message_id: int,
+        sender_alias: str,
+        recipient_alias: str,
+        encrypted_content: str,
+        created_at: Optional[str] = None,
+    ):
+        ts = created_at or datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self.db_name) as conn:
             await conn.execute('''
-                INSERT INTO files (id, messageId, senderAlias, recipientAlias, encryptedContent)
-                VALUES (?, ?, ?, ?, ?)
-            ''', (file_id, message_id, sender_alias, recipient_alias, encrypted_content))
+                INSERT INTO files (id, messageId, senderAlias, recipientAlias, encryptedContent, createdAt)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ''', (file_id, message_id, sender_alias, recipient_alias, encrypted_content, ts))
             await conn.commit()
 
     async def get_file(self, file_id: str) -> Optional[Dict[str, Any]]:
@@ -133,6 +151,23 @@ class Database:
             if row:
                 return dict(row)
             return None
+
+    async def delete_expired_files(self, retention_hours: int = 48) -> int:
+        cutoff = (datetime.now(UTC) - timedelta(hours=retention_hours)).isoformat()
+        async with aiosqlite.connect(self.db_name) as conn:
+            cursor = await conn.execute(
+                '''
+                DELETE FROM files
+                WHERE (createdAt IS NOT NULL AND createdAt < ?)
+                   OR (createdAt IS NULL AND messageId IN (
+                       SELECT id FROM messages WHERE serverTimestamp < ?
+                   ))
+                ''',
+                (cutoff, cutoff),
+            )
+            deleted = cursor.rowcount
+            await conn.commit()
+            return deleted
 
     async def truncate(self):
         async with aiosqlite.connect(self.db_name) as conn:

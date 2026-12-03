@@ -692,7 +692,7 @@ class SilentClient:
         _retried: bool = False,
     ) -> Any:
         url = f"{self.server_url}{path}"
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "User-Agent": "silent-cli/2.0"}
         data: Optional[bytes] = None
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")

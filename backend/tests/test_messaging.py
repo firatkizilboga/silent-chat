@@ -284,3 +284,63 @@ def test_retrieve_file_unauthorized(client: TestClient, registered_alice, regist
     charlie_token = get_jwt_for_user(client, charlie_details)
     response = client.get(f"/files/{file_id}", headers={"Authorization": f"Bearer {charlie_token}"})
     assert response.status_code == 403
+
+
+def test_expired_files_cleanup(client: TestClient, registered_alice, registered_bob):
+    """
+    Files older than the retention window (48h / 2 days) are automatically deleted,
+    while recent files remain accessible.
+    """
+    import asyncio
+    import json
+    import aiosqlite
+    from datetime import datetime, timedelta, UTC
+    from app.db import db
+
+    alice_token = get_jwt_for_user(client, registered_alice)
+    bob_token = get_jwt_for_user(client, registered_bob)
+
+    for content, sig in (("OLD_FILE_BLOB", "SIG_OLD"), ("FRESH_FILE_BLOB", "SIG_FRESH")):
+        resp = client.post(
+            "/messages",
+            json={
+                "recipientAlias": registered_bob["alias"],
+                "type": "FILE",
+                "encryptedMessage": content,
+                "signature": sig,
+            },
+            headers={"Authorization": f"Bearer {alice_token}"},
+        )
+        assert resp.status_code == 202
+
+    msgs = client.get("/messages", headers={"Authorization": f"Bearer {bob_token}"}).json()
+    file_ids = [
+        json.loads(m["encryptedMessage"])["fileId"]
+        for m in msgs
+        if m["type"] == "FILE"
+    ]
+    assert len(file_ids) == 2
+    old_id, fresh_id = file_ids
+
+    # Backdate the first file to 49 hours ago
+    expired_ts = (datetime.now(UTC) - timedelta(hours=49)).isoformat()
+
+    async def _backdate_and_cleanup():
+        async with aiosqlite.connect(db.db_name) as conn:
+            await conn.execute(
+                "UPDATE files SET createdAt = ? WHERE id = ?",
+                (expired_ts, old_id),
+            )
+            await conn.commit()
+        return await db.delete_expired_files(retention_hours=48)
+
+    deleted = asyncio.run(_backdate_and_cleanup())
+    assert deleted == 1
+
+    # Expired file is gone (404), fresh file is still downloadable (200)
+    resp_old = client.get(f"/files/{old_id}", headers={"Authorization": f"Bearer {bob_token}"})
+    assert resp_old.status_code == 404
+
+    resp_fresh = client.get(f"/files/{fresh_id}", headers={"Authorization": f"Bearer {bob_token}"})
+    assert resp_fresh.status_code == 200
+    assert resp_fresh.json()["encryptedContent"] == "FRESH_FILE_BLOB"

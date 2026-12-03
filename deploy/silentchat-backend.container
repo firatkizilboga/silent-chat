@@ -8,8 +8,7 @@ ContainerName=silentchat-backend
 PublishPort=127.0.0.1:8000:8000
 Volume=%h/apps/silentchat/data:/data:Z
 EnvironmentFile=%h/apps/silentchat/backend.env
-Memory=512m
-PidsLimit=256
+# (resource limits need cgroup memory enabled on the Pi kernel; see notes)
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=ALL

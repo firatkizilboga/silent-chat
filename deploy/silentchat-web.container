@@ -5,7 +5,7 @@ Description=silent-chat web frontend
 Image=localhost/silentchat-web:latest
 ContainerName=silentchat-web
 PublishPort=127.0.0.1:8080:8080
-Memory=128m
+# (resource limits need cgroup memory enabled on the Pi kernel; see notes)
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=ALL
