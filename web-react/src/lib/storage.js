@@ -1,10 +1,10 @@
+import { identity } from './silent.js';
 /**
  * SilentChat - IndexedDB Storage Service
  * v2: at-rest encryption, compound [peer,timestamp] index
  */
 
-import { arrayBufferToBase64, base64ToArrayBuffer } from './utils.js';
-import { exportPublicKeyPem, encryptAtRest, decryptAtRest } from './crypto.js';
+import { encryptAtRest, decryptAtRest } from './crypto.js';
 
 const DB_NAME = 'SilentChatDB';
 const DB_VERSION = 2;
@@ -62,11 +62,18 @@ class StorageService {
         return result ? result.value : null;
     }
 
-    async getSalt() {
+    async getSalt(alias = null) {
+        if (alias) {
+            const scoped = await this.getConfig(`atRestSalt_${alias}`);
+            if (scoped) return scoped;
+        }
         return this.getConfig('atRestSalt');
     }
 
-    async setSalt(salt) {
+    async setSalt(salt, alias = null) {
+        if (alias) {
+            return this.setConfig(`atRestSalt_${alias}`, salt);
+        }
         return this.setConfig('atRestSalt', salt);
     }
 
@@ -147,15 +154,23 @@ class StorageService {
         await this.init();
         const records = await this.getAllMessages();
         const plaintext = records.filter(r => !r.encrypted);
-        if (plaintext.length === 0) return;
-
-        console.log(`[Storage] Migrating ${plaintext.length} messages to encrypted storage`);
-        for (const record of plaintext) {
-            const { id, peer, timestamp, msgId, ...rest } = record;
-            const encrypted = await encryptAtRest(atRestKey, rest);
-            await this.runTransaction('messages', 'readwrite', store =>
-                store.put({ id, peer, timestamp, msgId: msgId || null, encrypted })
-            );
+        if (plaintext.length > 0) {
+            console.log(`[Storage] Migrating ${plaintext.length} messages to encrypted storage`);
+            for (const record of plaintext) {
+                const { id, peer, timestamp, msgId, ...rest } = record;
+                const encrypted = await encryptAtRest(atRestKey, rest);
+                await this.runTransaction('messages', 'readwrite', store =>
+                    store.put({ id, peer, timestamp, msgId: msgId || null, encrypted })
+                );
+            }
+        }
+        // Also encrypt any pre-existing plaintext sensitive config entries
+        for (const cfgKey of [PEER_KEY_PINS_KEY, 'token', 'seenSignatures']) {
+            const val = await this.getConfig(cfgKey);
+            if (val !== null && val !== undefined && !val.encrypted) {
+                const encrypted = await encryptAtRest(atRestKey, val);
+                await this.setConfig(cfgKey, { encrypted });
+            }
         }
         console.log('[Storage] Migration complete');
     }
@@ -173,7 +188,9 @@ class StorageService {
                 const cursor = event.target.result;
                 if (cursor) {
                     const key = cursor.key;
-                    if (!key.startsWith('keys_') && key !== 'sessionKeys' && key !== 'atRestSalt' && key !== PEER_KEY_PINS_KEY) {
+                    if (!key.startsWith('keys_') && !key.startsWith('atRestSalt_') &&
+                        !key.startsWith(`${PEER_KEY_PINS_KEY}_`) &&
+                        key !== 'atRestSalt' && key !== PEER_KEY_PINS_KEY) {
                         cursor.delete();
                     }
                     cursor.continue();
@@ -220,112 +237,85 @@ export async function loadPeerMessages(peer, atRestKey, { limit = 100, before = 
     return decryptStoredMessages(records, atRestKey);
 }
 
-// ========================================
-// Session Keys
-// ========================================
-
-export async function saveSessionKeys(activeSessions, atRestKey) {
-    if (Object.keys(activeSessions).length === 0) return;
-
-    const sessionsToStore = {};
-    for (const [peer, keyBytes] of Object.entries(activeSessions)) {
-        sessionsToStore[peer] = arrayBufferToBase64(keyBytes.buffer || keyBytes);
-    }
-
-    if (atRestKey) {
-        const encrypted = await encryptAtRest(atRestKey, sessionsToStore);
-        await db.setConfig('sessionKeys', { encrypted });
-    } else {
-        await db.setConfig('sessionKeys', sessionsToStore);
-    }
+function peerPinsConfigKey(alias) {
+    return alias ? `${PEER_KEY_PINS_KEY}_${alias}` : PEER_KEY_PINS_KEY;
 }
 
-export async function loadSessionKeys(atRestKey) {
-    const stored = await db.getConfig('sessionKeys');
+async function readPeerKeyPins(atRestKey, alias = null) {
+    const key = peerPinsConfigKey(alias);
+    let stored = await db.getConfig(key);
+    if (!stored && alias) {
+        // Legacy fallback only if unscoped pins are unencrypted or decryptable with this key
+        const legacy = await db.getConfig(PEER_KEY_PINS_KEY);
+        if (legacy) {
+            if (!legacy.encrypted) return legacy;
+            if (atRestKey) {
+                try {
+                    return await decryptAtRest(atRestKey, legacy.encrypted);
+                } catch {
+                    return {};
+                }
+            }
+        }
+    }
     if (!stored) return {};
 
-    try {
-        let raw;
-        if (atRestKey && stored.encrypted) {
-            raw = await decryptAtRest(atRestKey, stored.encrypted);
-        } else if (!stored.encrypted) {
-            raw = stored; // legacy unencrypted
-        } else {
-            return {};
-        }
-
-        const sessions = {};
-        for (const [peer, keyB64] of Object.entries(raw)) {
-            sessions[peer] = new Uint8Array(base64ToArrayBuffer(keyB64));
-        }
-        return sessions;
-    } catch (e) {
-        console.error('[Storage] Failed to load session keys:', e);
-        return {};
-    }
+    if (!stored.encrypted) return stored;
+    if (!atRestKey) throw new Error('Unlock peer key pins before messaging');
+    return decryptAtRest(atRestKey, stored.encrypted);
 }
 
-async function readPeerKeyPins(atRestKey) {
-    const stored = await db.getConfig(PEER_KEY_PINS_KEY);
-    if (!stored) return {};
-
-    try {
-        if (atRestKey && stored.encrypted) {
-            return await decryptAtRest(atRestKey, stored.encrypted);
-        }
-        if (!stored.encrypted) {
-            return stored;
-        }
-        return {};
-    } catch (e) {
-        console.error('[Storage] Failed to load peer key pins:', e);
-        return {};
-    }
-}
-
-async function writePeerKeyPins(pins, atRestKey) {
+async function writePeerKeyPins(pins, atRestKey, alias = null) {
+    const key = peerPinsConfigKey(alias);
     if (atRestKey) {
         const encrypted = await encryptAtRest(atRestKey, pins);
-        await db.setConfig(PEER_KEY_PINS_KEY, { encrypted });
+        await db.setConfig(key, { encrypted });
         return;
     }
-    await db.setConfig(PEER_KEY_PINS_KEY, pins);
+    await db.setConfig(key, pins);
 }
 
-export async function getPinnedPeerKeyFingerprint(peer, atRestKey) {
-    const pins = await readPeerKeyPins(atRestKey);
+export async function getPinnedPeerKeyFingerprint(peer, atRestKey, alias = null) {
+    const pins = await readPeerKeyPins(atRestKey, alias);
     return pins?.[peer]?.fingerprint || null;
 }
 
-export async function pinPeerKeyFingerprint(peer, fingerprint, atRestKey) {
+export async function pinPeerKeyFingerprint(peer, fingerprint, atRestKey, alias = null) {
     if (!peer || !fingerprint) return;
-    const pins = await readPeerKeyPins(atRestKey);
-    pins[peer] = {
-        fingerprint,
-        pinnedAt: pins[peer]?.pinnedAt || Date.now()
-    };
-    await writePeerKeyPins(pins, atRestKey);
+    const lockName = alias ? `silentchat-peer-key-pins-${alias}` : 'silentchat-peer-key-pins';
+    await navigator.locks.request(lockName, async () => {
+        const pins = await readPeerKeyPins(atRestKey, alias);
+        if (Object.hasOwn(pins, peer)) {
+            if (pins[peer].fingerprint !== fingerprint) {
+                const error = new Error(`Security warning: @${peer}'s public key changed. Messages were blocked.`);
+                error.code = 'KEY_PIN_MISMATCH';
+                error.peer = peer;
+                error.expected = pins[peer].fingerprint;
+                error.received = fingerprint;
+                throw error;
+            }
+            return;
+        }
+        await writePeerKeyPins({ ...pins, [peer]: { fingerprint, pinnedAt: Date.now() } }, atRestKey, alias);
+    });
 }
 
 // ========================================
-// RSA Keys
+// Identity Keys (libsilent v2)
 // ========================================
 
 export async function saveKeys(alias, keyPair, atRestKey) {
     if (!keyPair || !alias) return;
-    const keys = {
-        alias,
-        privateKey: arrayBufferToBase64(keyPair.privateKeyPkcs8),
-        publicKey: arrayBufferToBase64(keyPair.publicKeySpki)
-    };
-
-    if (atRestKey) {
-        const encrypted = await encryptAtRest(atRestKey, keys);
-        await db.setConfig(`keys_${alias}`, { encrypted });
-    } else {
-        await db.setConfig(`keys_${alias}`, keys);
+    if (!atRestKey) {
+        throw new Error('Refusing to persist identity keys without at-rest encryption');
     }
-    console.log('[Storage] Saved keys for:', alias);
+    if (!keyPair.secret || !keyPair.secret.startsWith('sc2:')) {
+        throw new Error('Unsupported identity key format');
+    }
+
+    const encrypted = await encryptAtRest(atRestKey, { alias, secret: keyPair.secret });
+    await db.setConfig(`keys_${alias}`, { encrypted });
+    console.log('[Storage] Saved encrypted keys for:', alias);
 }
 
 export async function loadKeys(alias, atRestKey) {
@@ -353,30 +343,20 @@ export async function loadKeys(alias, atRestKey) {
             throw new Error('KEYS_ENCRYPTED');
         }
 
-        const privateKeyPkcs8 = base64ToArrayBuffer(keys.privateKey);
-        const publicKeySpki = base64ToArrayBuffer(keys.publicKey);
+        if (!keys?.secret || !keys.secret.startsWith('sc2:')) {
+            const legacyErr = new Error('Unsupported legacy identity. Clear site data to register a new post-quantum identity.');
+            legacyErr.code = 'UNSUPPORTED_IDENTITY';
+            throw legacyErr;
+        }
 
-        const encryptPrivateKey = await crypto.subtle.importKey(
-            'pkcs8', privateKeyPkcs8, { name: 'RSA-OAEP', hash: 'SHA-256' }, true, ['decrypt']
-        );
-        const encryptPublicKey = await crypto.subtle.importKey(
-            'spki', publicKeySpki, { name: 'RSA-OAEP', hash: 'SHA-256' }, true, ['encrypt']
-        );
-        const signPrivateKey = await crypto.subtle.importKey(
-            'pkcs8', privateKeyPkcs8, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, true, ['sign']
-        );
-        const signPublicKey = await crypto.subtle.importKey(
-            'spki', publicKeySpki, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, true, ['verify']
-        );
-
-        const keyPair = { encryptPrivateKey, encryptPublicKey, signPrivateKey, signPublicKey, privateKeyPkcs8, publicKeySpki };
-        const publicKeyPem = await exportPublicKeyPem(publicKeySpki);
-
-        console.log(`[Keys] Loaded existing keys for '${alias}'`);
-        return { keyPair, publicKeyPem };
-    } catch (e) {
-        console.error('Failed to load keys:', e);
-        return null;
+        const keyPair = await identity(keys.secret);
+        return { keyPair, publicKeyPem: keyPair.public };
+    } catch (error) {
+        if (error.message === 'KEYS_ENCRYPTED' || error.message === 'WRONG_PASSPHRASE' || error.code === 'UNSUPPORTED_IDENTITY') {
+            throw error;
+        }
+        if (error.name === 'OperationError') throw new Error('WRONG_PASSPHRASE', { cause: error });
+        throw new Error('Could not read the stored identity', { cause: error });
     }
 }
 
@@ -413,7 +393,6 @@ export async function loadState(atRestKey) {
         const lastMessageId = await db.getConfig('lastMessageId') || 0;
         const seenSigsArr = await decryptConfig('seenSignatures', atRestKey, []);
         const seenSignatures = new Set(seenSigsArr);
-        const pendingMessages = await decryptConfig('pendingMessages', atRestKey, {});
 
         // Load only peer list (keys from DB) but NOT their messages — decrypt on demand per peer
         const allRecords = await db.getAllMessages();
@@ -445,9 +424,7 @@ export async function loadState(atRestKey) {
             }
         }
 
-        const activeSessions = await loadSessionKeys(atRestKey);
-
-        return { alias, token, lastMessageId, seenSignatures, pendingMessages, messages, peerLastMessage, activeSessions };
+        return { alias, token, lastMessageId, seenSignatures, messages, peerLastMessage };
     } catch (e) {
         if (e.message?.includes('decryption') || e.name === 'OperationError') {
             throw new Error('WRONG_PASSPHRASE');
@@ -462,8 +439,4 @@ export async function saveState(state, atRestKey) {
     await encryptConfig('seenSignatures', Array.from(state.seenSignatures), atRestKey);
     await db.setConfig('lastMessageId', state.lastMessageId || 0);
     if (state.currentPeer) await encryptConfig('currentPeer', state.currentPeer, atRestKey);
-    if (Object.keys(state.pendingMessages).length > 0) {
-        await encryptConfig('pendingMessages', state.pendingMessages, atRestKey);
-    }
-    await saveSessionKeys(state.activeSessions, atRestKey);
 }

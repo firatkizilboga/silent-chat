@@ -1,3 +1,4 @@
+import * as silent from './silent.js';
 /**
  * SilentChat - API Functions
  * Server communication with AbortController support
@@ -5,20 +6,8 @@
  */
 
 import { SERVER_URL } from './config.js';
-import { showNotification, pemToArrayBuffer, arrayBufferToBase64 } from './utils.js';
-import {
-    generateKeyPair,
-    exportPublicKeyPem,
-    signData,
-    verifySignature,
-    importPeerPublicKey,
-    encryptAesKey,
-    decryptAesKey,
-    generateAesKey,
-    encryptMessage,
-    decryptMessage
-} from './crypto.js';
-import { db, saveKeys, loadKeys, getPinnedPeerKeyFingerprint, pinPeerKeyFingerprint } from './storage.js';
+import { showNotification, arrayBufferToBase64 } from './utils.js';
+import { db, loadKeys, getPinnedPeerKeyFingerprint, pinPeerKeyFingerprint } from './storage.js';
 const SELF_SYNC_TYPE = 'SELF_SYNC';
 
 // ========================================
@@ -72,18 +61,23 @@ async function apiRequestWithState(endpoint, options = {}, state = null, dispatc
     return apiRequest(endpoint, options, token, signal, refreshContext);
 }
 
-async function getPublicKeyFingerprint(pem) {
-    const spki = pemToArrayBuffer(pem);
-    const digest = await crypto.subtle.digest('SHA-256', spki);
+async function signChallenge(pair, purpose, alias, nonce) {
+    if (!pair?.secret) throw new Error('Invalid identity key');
+    return silent.authSignature(pair, purpose, alias, nonce);
+}
+
+async function getPublicKeyFingerprint(bundle) {
+    const { bytes } = await silent.decodePublicKey(bundle);
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
     return arrayBufferToBase64(digest);
 }
 
-async function validateAndPinPeerKey(alias, pem, atRestKey = null) {
+async function validateAndPinPeerKey(alias, pem, atRestKey = null, selfAlias = null) {
     const fingerprint = await getPublicKeyFingerprint(pem);
-    const pinnedFingerprint = await getPinnedPeerKeyFingerprint(alias, atRestKey);
+    const pinnedFingerprint = await getPinnedPeerKeyFingerprint(alias, atRestKey, selfAlias);
 
     if (!pinnedFingerprint) {
-        await pinPeerKeyFingerprint(alias, fingerprint, atRestKey);
+        await pinPeerKeyFingerprint(alias, fingerprint, atRestKey, selfAlias);
         console.log(`[KeyPin] Pinned public key for @${alias}`);
         return;
     }
@@ -106,16 +100,17 @@ function generateClientMsgId() {
 // ========================================
 // Authentication
 // ========================================
-export async function registerAndLogin(alias, setStatus) {
-    const loadedKeys = await loadKeys(alias);
+export async function registerAndLogin(alias, setStatus, importedIdentity = null) {
+    const loadedKeys = importedIdentity || await loadKeys(alias);
     let keyPair, publicKeyPem;
 
     if (!loadedKeys) {
         setStatus?.("Generating encryption keys...");
-        keyPair = await generateKeyPair();
-        publicKeyPem = await exportPublicKeyPem(keyPair.publicKeySpki);
+        keyPair = await silent.identity();
+        publicKeyPem = keyPair.public;
 
-        await saveKeys(alias, keyPair);
+        // Do NOT persist unencrypted secret seeds to IndexedDB here; AppContext
+        // saves keyPair encrypted once setupPassphrase() derives atRestKey.
 
         setStatus?.("Registering identity...");
         const chalRes = await apiRequest('/auth/register-challenge', {
@@ -127,7 +122,7 @@ export async function registerAndLogin(alias, setStatus) {
         if (!chalRes.ok) throw new Error("Failed to get registration challenge");
         const { nonce } = await chalRes.json();
 
-        const signedNonce = await signData(keyPair.signPrivateKey, nonce);
+        const signedNonce = await signChallenge(keyPair, 'register', alias, nonce);
 
         const regRes = await apiRequest('/auth/register-complete', {
             method: 'POST',
@@ -161,7 +156,7 @@ export async function registerAndLogin(alias, setStatus) {
         setStatus?.("User not found, re-registering...");
 
         if (!publicKeyPem && keyPair) {
-            publicKeyPem = await exportPublicKeyPem(keyPair.publicKeySpki);
+            publicKeyPem = keyPair.public;
         }
 
         const chalRes = await apiRequest('/auth/register-challenge', {
@@ -173,7 +168,7 @@ export async function registerAndLogin(alias, setStatus) {
         if (!chalRes.ok) throw new Error("Failed to get registration challenge");
         const { nonce } = await chalRes.json();
 
-        const signedNonce = await signData(keyPair.signPrivateKey, nonce);
+        const signedNonce = await signChallenge(keyPair, 'register', alias, nonce);
 
         const regRes = await apiRequest('/auth/register-complete', {
             method: 'POST',
@@ -202,7 +197,7 @@ export async function registerAndLogin(alias, setStatus) {
     const loginData = await loginChalRes.json();
     const challenge = loginData.challenge || loginData.nonce;
 
-    const signedChallenge = await signData(keyPair.signPrivateKey, challenge);
+    const signedChallenge = await signChallenge(keyPair, 'login', alias, challenge);
 
     const loginRes = await apiRequest('/auth/login-complete', {
         method: 'POST',
@@ -228,7 +223,7 @@ export async function refreshToken(alias, keyPair) {
     if (!chalRes.ok) throw new Error(`Failed to get login challenge: ${chalRes.status}`);
     
     const { nonce } = await chalRes.json();
-    const signedChallenge = await signData(keyPair.signPrivateKey, nonce);
+    const signedChallenge = await signChallenge(keyPair, 'login', alias, nonce);
     const loginRes = await apiRequest('/auth/login-complete', {
         method: 'POST',
         body: JSON.stringify({ alias, nonce, signedChallenge }),
@@ -252,12 +247,11 @@ export async function fetchPeerKey(targetAlias, state, dispatch = null) {
         if (!res.ok) return null;
 
         const { publicKey: pem } = await res.json();
-        await validateAndPinPeerKey(targetAlias, pem, state?.atRestKey);
-
-        return {
-            encrypt: await importPeerPublicKey(pem, true),
-            verify: await importPeerPublicKey(pem, false)
-        };
+        if (!state?.keyPair?.secret || typeof pem !== 'string' || !pem.startsWith('sc2:')) {
+            return { incompatible: true };
+        }
+        await validateAndPinPeerKey(targetAlias, pem, state?.atRestKey, state?.alias);
+        return { public: pem };
     } catch (e) {
         if (e?.code === 'KEY_PIN_MISMATCH') {
             console.error('[KeyPin] Key mismatch detected:', e);
@@ -268,50 +262,28 @@ export async function fetchPeerKey(targetAlias, state, dispatch = null) {
     }
 }
 
-async function ensureSelfSyncSession(state, dispatch) {
-    let session = state.activeSessions[state.alias];
-    if (session) return session;
-
-    let selfKey = state.peerPublicKeys[state.alias];
-    if (!selfKey) {
-        selfKey = await fetchPeerKey(state.alias, state, dispatch);
-        if (!selfKey) throw new Error("Could not fetch your public key for self-sync");
-        dispatch({ type: 'SET_PEER_KEY', peer: state.alias, key: selfKey });
+async function prepareMessage(peerKey, type, plaintext, state) {
+    if (peerKey.incompatible || !peerKey.public) {
+        throw new Error('Incompatible peer public key');
     }
-
-    const aesKey = await generateAesKey();
-    dispatch({ type: 'SET_SESSION', peer: state.alias, key: aesKey });
-
-    const encryptedKey = await encryptAesKey(selfKey.encrypt, aesKey);
-    const keySig = await signData(state.keyPair.signPrivateKey, encryptedKey);
-
-    await apiRequestWithState('/messages', {
-        method: 'POST',
-        body: JSON.stringify({
-            recipientAlias: state.alias,
-            type: 'KEY_EXCHANGE',
-            encryptedMessage: encryptedKey,
-            signature: keySig
-        })
-    }, state, dispatch);
-
-    return aesKey;
+    if (!state?.keyPair?.secret) {
+        throw new Error('Missing identity key');
+    }
+    return silent.seal(state.keyPair, peerKey.public, type, plaintext);
 }
 
 async function sendSelfSyncCopy(state, dispatch, payload) {
-    const session = await ensureSelfSyncSession(state, dispatch);
-    const encryptedPayload = await encryptMessage(session, JSON.stringify(payload));
-    const signature = await signData(state.keyPair.signPrivateKey, encryptedPayload);
-
-    await apiRequestWithState('/messages', {
+    if (!state?.keyPair?.secret) throw new Error('Missing identity key');
+    const envelope = await silent.seal(state.keyPair, state.keyPair.public, SELF_SYNC_TYPE, JSON.stringify(payload));
+    const res = await apiRequestWithState('/messages', {
         method: 'POST',
         body: JSON.stringify({
             recipientAlias: state.alias,
             type: SELF_SYNC_TYPE,
-            encryptedMessage: encryptedPayload,
-            signature
+            ...envelope
         })
     }, state, dispatch);
+    if (!res.ok) throw new Error('Self-sync upload failed');
 }
 
 // ========================================
@@ -327,30 +299,9 @@ export async function sendMessage(targetAlias, text, state, dispatch) {
         dispatch({ type: 'SET_PEER_KEY', peer: targetAlias, key: peerKey });
     }
 
-    let session = state.activeSessions[targetAlias];
-    if (!session) {
-        const aesKey = await generateAesKey();
-        session = aesKey;
-        dispatch({ type: 'SET_SESSION', peer: targetAlias, key: aesKey });
+    const { encryptedMessage, signature } = await prepareMessage(peerKey, 'TEXT', text, state);
 
-        const encryptedKey = await encryptAesKey(peerKey.encrypt, aesKey);
-        const keySig = await signData(state.keyPair.signPrivateKey, encryptedKey);
-
-        await apiRequestWithState('/messages', {
-            method: 'POST',
-            body: JSON.stringify({
-                recipientAlias: targetAlias,
-                type: 'KEY_EXCHANGE',
-                encryptedMessage: encryptedKey,
-                signature: keySig
-            })
-        }, state, dispatch);
-    }
-
-    const encryptedMessage = await encryptMessage(session, text);
-    const signature = await signData(state.keyPair.signPrivateKey, encryptedMessage);
-
-    await apiRequestWithState('/messages', {
+    const response = await apiRequestWithState('/messages', {
         method: 'POST',
         body: JSON.stringify({
             recipientAlias: targetAlias,
@@ -359,6 +310,7 @@ export async function sendMessage(targetAlias, text, state, dispatch) {
             signature
         })
     }, state, dispatch);
+    if (!response.ok) throw new Error('Message upload failed');
 
     let messageObj = {
         peer: targetAlias,
@@ -401,26 +353,6 @@ export async function sendFile(targetAlias, file, state, dispatch) {
         dispatch({ type: 'SET_PEER_KEY', peer: targetAlias, key: peerKey });
     }
 
-    let session = state.activeSessions[targetAlias];
-    if (!session) {
-        const aesKey = await generateAesKey();
-        session = aesKey;
-        dispatch({ type: 'SET_SESSION', peer: targetAlias, key: aesKey });
-
-        const encryptedKey = await encryptAesKey(peerKey.encrypt, aesKey);
-        const keySig = await signData(state.keyPair.signPrivateKey, encryptedKey);
-
-        await apiRequestWithState('/messages', {
-            method: 'POST',
-            body: JSON.stringify({
-                recipientAlias: targetAlias,
-                type: 'KEY_EXCHANGE',
-                encryptedMessage: encryptedKey,
-                signature: keySig
-            })
-        }, state, dispatch);
-    }
-
     // Read file as base64
     const fileData = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -436,11 +368,10 @@ export async function sendFile(targetAlias, file, state, dispatch) {
         size: file.size,
         data: fileData
     };
-    const encryptedContent = await encryptMessage(session, JSON.stringify(attachment));
-    const signature = await signData(state.keyPair.signPrivateKey, encryptedContent);
+    const { encryptedMessage: encryptedContent, signature } = await prepareMessage(peerKey, 'FILE', JSON.stringify(attachment), state);
 
     // Send as FILE type - server will store separately
-    await apiRequestWithState('/messages', {
+    const response = await apiRequestWithState('/messages', {
         method: 'POST',
         body: JSON.stringify({
             recipientAlias: targetAlias,
@@ -449,6 +380,7 @@ export async function sendFile(targetAlias, file, state, dispatch) {
             signature
         })
     }, state, dispatch);
+    if (!response.ok) throw new Error('Message upload failed');
 
     let messageObj = {
         peer: targetAlias,
@@ -524,7 +456,7 @@ export async function pollMessages(state, dispatch, signal) {
             }
 
             const sender = msg.senderAlias || 'Unknown';
-            if (sender === state.alias && msg.type !== 'KEY_EXCHANGE' && msg.type !== SELF_SYNC_TYPE) {
+            if (sender === state.alias && msg.type !== SELF_SYNC_TYPE) {
                 dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: sig });
                 continue;
             }
@@ -546,143 +478,11 @@ export async function pollMessages(state, dispatch, signal) {
                 dispatch({ type: 'SET_PEER_KEY', peer: sender, key: peerKey });
             }
 
-            // Verify signature (skip for FILE type - we verify on fetched content)
-            if (msg.type !== 'FILE') {
-                const verified = await verifySignature(peerKey.verify, msg.encryptedMessage, sig);
-                if (!verified) {
-                    console.log('[Poll] Signature verification failed for:', sender);
-                    continue;
-                }
-            }
-
-            if (msg.type === 'KEY_EXCHANGE') {
-                try {
-                    console.log('[Poll] Processing key exchange from:', sender);
-                    const aesKey = await decryptAesKey(state.keyPair.encryptPrivateKey, msg.encryptedMessage);
-                    dispatch({ type: 'SET_SESSION', peer: sender, key: aesKey });
-                    dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: sig });
-                    if (sender !== state.alias) {
-                        dispatch({ type: 'INIT_PEER', peer: sender });
-                        updatedPeers.add(sender);
-                    }
-                    console.log('[Poll] Key exchange successful with:', sender);
-
-                    // Process pending messages
-                    const pending = state.pendingMessages[sender];
-                    if (pending && pending.length > 0) {
-                        console.log(`[Pending] Processing ${pending.length} messages for ${sender}`);
-                        for (const pendingMsg of pending) {
-                            const processedPeer = await processTextOrFileMessage(pendingMsg, sender, aesKey, dispatch, state);
-                            if (processedPeer) updatedPeers.add(processedPeer);
-                        }
-                        dispatch({ type: 'CLEAR_PENDING', peer: sender });
-                        if (sender !== state.alias) updatedPeers.add(sender);
-                    }
-                } catch (e) {
-                    console.error("Key exchange failed:", e);
-                }
-            } else if (msg.type === 'TEXT') {
-                const session = state.activeSessions[sender];
-                if (!session) {
-                    console.log('[Poll] No active session for:', sender, 'queueing message');
-                    dispatch({ type: 'ADD_PENDING', peer: sender, message: msg });
-                    dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: sig });
-                    continue;
-                }
-
-                try {
-                    const text = await decryptMessage(session, msg.encryptedMessage);
-                    console.log('[Poll] Decrypted message from:', sender);
-
-                    let messageObj = {
-                        peer: sender,
-                        sender,
-                        text,
-                        timestamp: msg.timestamp || Date.now(),
-                        msgId: msg.id
-                    };
-
-                    // Backward compatibility: detect embedded attachments in TEXT messages
-                    // (from old vanilla JS version that sent files as TEXT with JSON)
-                    try {
-                        const parsed = JSON.parse(text);
-                        if (parsed.attachment) {
-                            messageObj.attachment = parsed.attachment;
-                            messageObj.text = '';
-                        }
-                    } catch {
-                        // Not JSON, just regular text - that's fine
-                    }
-
-                    dispatch({ type: 'ADD_MESSAGE', peer: sender, message: messageObj });
-                    await db.addMessage(messageObj, state?.atRestKey);
-                    dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: sig });
-                    updatedPeers.add(sender);
-                } catch (e) {
-                    console.error("Decryption failed:", e);
-                }
-            } else if (msg.type === SELF_SYNC_TYPE) {
-                const session = state.activeSessions[sender];
-                if (!session) {
-                    console.log('[Poll] No self session for sync copy, queueing');
-                    dispatch({ type: 'ADD_PENDING', peer: sender, message: msg });
-                    dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: sig });
-                    continue;
-                }
-
-                const processedPeer = await processTextOrFileMessage(msg, sender, session, dispatch, state);
-                if (processedPeer) updatedPeers.add(processedPeer);
+            if (peerKey.incompatible) continue;
+            const peer = await processTextOrFileMessage(msg, sender, dispatch, state, peerKey, signal);
+            if (peer) {
+                updatedPeers.add(peer);
                 dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: sig });
-            } else if (msg.type === 'FILE') {
-                const session = state.activeSessions[sender];
-                if (!session) {
-                    console.log('[Poll] No active session for FILE from:', sender, 'queueing');
-                    dispatch({ type: 'ADD_PENDING', peer: sender, message: msg });
-                    dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: sig });
-                    continue;
-                }
-
-                try {
-                    // The encryptedMessage contains a reference to the file
-                    const { fileId } = JSON.parse(msg.encryptedMessage);
-                    console.log('[Poll] Fetching file:', fileId);
-
-                    // Fetch the actual encrypted content
-                    const fileRes = await apiRequestWithState(`/files/${fileId}`, {}, state, dispatch, signal);
-                    if (!fileRes.ok) {
-                        console.error('[Poll] Failed to fetch file:', fileId);
-                        continue;
-                    }
-
-                    const { encryptedContent } = await fileRes.json();
-
-                    // Verify signature on the actual encrypted content
-                    const verified = await verifySignature(peerKey.verify, encryptedContent, sig);
-                    if (!verified) {
-                        console.log('[Poll] FILE signature verification failed for:', sender);
-                        continue;
-                    }
-
-                    const decrypted = await decryptMessage(session, encryptedContent);
-                    const attachment = JSON.parse(decrypted);
-
-                    let messageObj = {
-                        peer: sender,
-                        sender,
-                        text: '',
-                        attachment,
-                        timestamp: msg.timestamp || Date.now(),
-                        msgId: msg.id
-                    };
-
-                    dispatch({ type: 'ADD_MESSAGE', peer: sender, message: messageObj });
-                    await db.addMessage(messageObj, state?.atRestKey);
-                    dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: sig });
-                    updatedPeers.add(sender);
-                    console.log('[Poll] File received from:', sender);
-                } catch (e) {
-                    console.error("File decryption failed:", e);
-                }
             }
         }
 
@@ -707,11 +507,15 @@ export async function pollMessages(state, dispatch, signal) {
     }
 }
 
-// Helper to process TEXT/FILE messages (used for pending queue too)
-export async function processTextOrFileMessage(msg, sender, session, dispatch, state) {
+// Helper to process TEXT/FILE/SELF_SYNC envelopes via libsilent
+export async function processTextOrFileMessage(msg, sender, dispatch, state, peerKey, signal = null) {
+    if (!state?.keyPair?.secret || !peerKey?.public) return null;
+    if (msg.type === SELF_SYNC_TYPE && sender !== state.alias) return null;
+    if (msg.type !== 'TEXT' && msg.type !== 'FILE' && msg.type !== SELF_SYNC_TYPE) return null;
+    const decrypt = data => silent.open(state.keyPair, peerKey.public, msg.type, msg.signature, data);
     try {
         if (msg.type === SELF_SYNC_TYPE) {
-            const decrypted = await decryptMessage(session, msg.encryptedMessage);
+            const decrypted = await decrypt(msg.encryptedMessage);
             const payload = JSON.parse(decrypted);
             const targetAlias = payload?.targetAlias;
 
@@ -736,10 +540,10 @@ export async function processTextOrFileMessage(msg, sender, session, dispatch, s
             return targetAlias;
         } else if (msg.type === 'FILE') {
             const { fileId } = JSON.parse(msg.encryptedMessage);
-            const fileRes = await apiRequestWithState(`/files/${fileId}`, {}, state, dispatch);
-            if (!fileRes.ok) return;
+            const fileRes = await apiRequestWithState(`/files/${fileId}`, {}, state, dispatch, signal);
+            if (!fileRes.ok) return null;
             const { encryptedContent } = await fileRes.json();
-            const decrypted = await decryptMessage(session, encryptedContent);
+            const decrypted = await decrypt(encryptedContent);
             const attachment = JSON.parse(decrypted);
 
             let messageObj = {
@@ -754,7 +558,7 @@ export async function processTextOrFileMessage(msg, sender, session, dispatch, s
             await db.addMessage(messageObj, state?.atRestKey);
             return sender;
         } else {
-            const text = await decryptMessage(session, msg.encryptedMessage);
+            const text = await decrypt(msg.encryptedMessage);
             let messageObj = {
                 peer: sender,
                 sender,
@@ -785,12 +589,10 @@ export async function handleIncomingMessage(msg, state, dispatch) {
     if (state.seenSignatures.has(msg.signature)) return;
 
     const sender = msg.senderAlias || 'Unknown';
-    if (sender === state.alias && msg.type !== 'KEY_EXCHANGE' && msg.type !== SELF_SYNC_TYPE) {
+    if (sender === state.alias && msg.type !== SELF_SYNC_TYPE) {
         dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: msg.signature });
         return;
     }
-
-    // console.log('[MSG] Processing from:', sender, 'id:', msg.id);
 
     if (document.hidden && (msg.type === 'TEXT' || msg.type === 'FILE')) {
         showNotification(`New message from ${sender}`, "You have a new encrypted message");
@@ -806,87 +608,14 @@ export async function handleIncomingMessage(msg, state, dispatch) {
         dispatch({ type: 'SET_PEER_KEY', peer: sender, key: peerKey });
     }
 
-    // Verify signature (skip for FILE type - we verify on fetched content)
-    if (msg.type !== 'FILE') {
-        const verified = await verifySignature(peerKey.verify, msg.encryptedMessage, msg.signature);
-        if (!verified) {
-            console.log('[MSG] Signature verification failed for:', sender);
-            return;
-        }
-    }
-
-    if (msg.type === 'KEY_EXCHANGE') {
-        try {
-            const aesKey = await decryptAesKey(state.keyPair.encryptPrivateKey, msg.encryptedMessage);
-            dispatch({ type: 'SET_SESSION', peer: sender, key: aesKey });
-            dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: msg.signature });
-            if (sender !== state.alias) {
-                dispatch({ type: 'INIT_PEER', peer: sender });
-            }
-            // Pending messages will be handled by AppContext useEffect
-        } catch (e) {
-            console.error("Key exchange failed:", e);
-        }
-    } else if (msg.type === 'TEXT') {
-        const session = state.activeSessions[sender];
-        if (!session) {
-            dispatch({ type: 'ADD_PENDING', peer: sender, message: msg });
-            dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: msg.signature });
-            return;
-        }
-        await processTextOrFileMessage(msg, sender, session, dispatch, state);
+    if (peerKey.incompatible) return;
+    const peer = await processTextOrFileMessage(msg, sender, dispatch, state, peerKey);
+    if (peer) {
         dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: msg.signature });
-    } else if (msg.type === SELF_SYNC_TYPE) {
-        const session = state.activeSessions[sender];
-        if (!session) {
-            dispatch({ type: 'ADD_PENDING', peer: sender, message: msg });
-            dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: msg.signature });
-            return;
+        if (msg.id > (state.lastMessageId || 0)) {
+            dispatch({ type: 'SET_LAST_MESSAGE_ID', id: msg.id });
+            await db.setConfig('lastMessageId', msg.id);
         }
-        await processTextOrFileMessage(msg, sender, session, dispatch, state);
-        dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: msg.signature });
-    } else if (msg.type === 'FILE') {
-        const session = state.activeSessions[sender];
-        if (!session) {
-            dispatch({ type: 'ADD_PENDING', peer: sender, message: msg });
-            dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: msg.signature });
-            return;
-        }
-
-        try {
-            const { fileId } = JSON.parse(msg.encryptedMessage);
-            const fileRes = await apiRequestWithState(`/files/${fileId}`, {}, state, dispatch);
-            if (!fileRes.ok) return;
-
-            const { encryptedContent } = await fileRes.json();
-            const verified = await verifySignature(peerKey.verify, encryptedContent, msg.signature);
-            if (!verified) {
-                console.log('[MSG] FILE signature verification failed');
-                return;
-            }
-
-            const decrypted = await decryptMessage(session, encryptedContent);
-            const attachment = JSON.parse(decrypted);
-
-            let messageObj = {
-                peer: sender,
-                sender,
-                text: '',
-                attachment,
-                timestamp: msg.timestamp || Date.now(),
-                msgId: msg.id
-            };
-            dispatch({ type: 'ADD_MESSAGE', peer: sender, message: messageObj });
-            await db.addMessage(messageObj, state?.atRestKey);
-            dispatch({ type: 'ADD_SEEN_SIGNATURE', signature: msg.signature });
-        } catch (e) {
-            console.error("File processing failed:", e);
-        }
-    }
-
-    if (msg.id > (state.lastMessageId || 0)) {
-        dispatch({ type: 'SET_LAST_MESSAGE_ID', id: msg.id });
-        await db.setConfig('lastMessageId', msg.id);
     }
 }
 

@@ -1,48 +1,44 @@
 from fastapi.testclient import TestClient
 import pytest
-from tests.test_auth import generate_rsa_keys, sign_message, serialize_public_key, unique_alias
+from app.services.silent_lib import SILENT_AUTH_LOGIN, SILENT_AUTH_REGISTER
+from tests.test_auth import generate_v2_keys, sign_auth_challenge, serialize_public_key, unique_alias
 import base64
 
 @pytest.fixture(scope="function")
 def registered_alice(client: TestClient):
-    private_key, public_key = generate_rsa_keys()
+    secret_key, public_key = generate_v2_keys()
     alias = unique_alias("alice")
-    # Full registration for Alice
     resp = client.post("/auth/register-challenge", json={"alias": alias})
     nonce = resp.json()['nonce'].encode('utf-8')
-    sig = sign_message(private_key, nonce)
+    sig = sign_auth_challenge(secret_key, SILENT_AUTH_REGISTER, alias, nonce)
     client.post("/auth/register-complete", json={
         "alias": alias,
         "nonce": nonce.decode('utf-8'),
         "publicKey": serialize_public_key(public_key),
         "signedNonce": base64.b64encode(sig).decode('utf-8')
     })
-    return {"private_key": private_key, "public_key": public_key, "alias": alias}
+    return {"secret_key": secret_key, "public_key": public_key, "alias": alias}
 
 @pytest.fixture(scope="function")
 def registered_bob(client: TestClient):
-    private_key, public_key = generate_rsa_keys()
+    secret_key, public_key = generate_v2_keys()
     alias = unique_alias("bob")
-    # Full registration for Bob
     resp = client.post("/auth/register-challenge", json={"alias": alias})
     nonce = resp.json()['nonce'].encode('utf-8')
-    sig = sign_message(private_key, nonce)
+    sig = sign_auth_challenge(secret_key, SILENT_AUTH_REGISTER, alias, nonce)
     client.post("/auth/register-complete", json={
         "alias": alias,
         "nonce": nonce.decode('utf-8'),
         "publicKey": serialize_public_key(public_key),
         "signedNonce": base64.b64encode(sig).decode('utf-8')
     })
-    return {"private_key": private_key, "public_key": public_key, "alias": alias}
+    return {"secret_key": secret_key, "public_key": public_key, "alias": alias}
 
 
 def get_jwt_for_user(client: TestClient, user_details):
-    # Get login challenge
     resp = client.post("/auth/login-challenge", json={"alias": user_details["alias"]})
     nonce = resp.json()["nonce"].encode('utf-8')
-    # Sign challenge
-    sig = sign_message(user_details["private_key"], nonce)
-    # Complete login
+    sig = sign_auth_challenge(user_details["secret_key"], SILENT_AUTH_LOGIN, user_details["alias"], nonce)
     resp = client.post("/auth/login-complete", json={
         "alias": user_details["alias"],
         "nonce": nonce.decode('utf-8'),
@@ -72,21 +68,19 @@ def test_send_message_unauthenticated(client: TestClient):
     response = client.post("/messages", json={})
     assert response.status_code == 401
 
-def test_send_key_exchange_message(client: TestClient, registered_alice, registered_bob):
-    """
-    Tests sending a symmetric key to another user.
-    """
+def test_legacy_key_exchange_type_rejected(client: TestClient, registered_alice, registered_bob):
+    """Legacy KEY_EXCHANGE message type is rejected in v2."""
     alice_token = get_jwt_for_user(client, registered_alice)
     headers = {"Authorization": f"Bearer {alice_token}"}
 
     payload = {
         "recipientAlias": registered_bob['alias'],
         "type": "KEY_EXCHANGE",
-        "encryptedMessage": "BASE64_ENCODED_RSA_ENCRYPTED_AES_KEY",
-        "signature": "BASE64_SIGNATURE_OF_THE_ABOVE"
+        "encryptedMessage": "LEGACY_KEY_EXCHANGE_PAYLOAD",
+        "signature": "LEGACY_SIGNATURE"
     }
     response = client.post("/messages", json=payload, headers=headers)
-    assert response.status_code == 202
+    assert response.status_code == 422
 
 def test_get_messages_unauthenticated(client: TestClient):
     response = client.get("/messages")
@@ -251,12 +245,11 @@ def test_retrieve_file_unauthorized(client: TestClient, registered_alice, regist
     Tests that a third party cannot access files they're not part of.
     """
     # Register a third user (Charlie)
-    from tests.test_auth import generate_rsa_keys, sign_message, serialize_public_key, unique_alias
-    private_key, public_key = generate_rsa_keys()
+    secret_key, public_key = generate_v2_keys()
     charlie_alias = unique_alias("charlie")
     resp = client.post("/auth/register-challenge", json={"alias": charlie_alias})
     nonce = resp.json()['nonce'].encode('utf-8')
-    sig = sign_message(private_key, nonce)
+    sig = sign_auth_challenge(secret_key, SILENT_AUTH_REGISTER, charlie_alias, nonce)
     client.post("/auth/register-complete", json={
         "alias": charlie_alias,
         "nonce": nonce.decode('utf-8'),
@@ -264,7 +257,7 @@ def test_retrieve_file_unauthorized(client: TestClient, registered_alice, regist
         "signedNonce": base64.b64encode(sig).decode('utf-8')
     })
 
-    charlie_details = {"private_key": private_key, "public_key": public_key, "alias": charlie_alias}
+    charlie_details = {"secret_key": secret_key, "public_key": public_key, "alias": charlie_alias}
     
     alice_token = get_jwt_for_user(client, registered_alice)
     

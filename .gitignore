@@ -37,5 +37,6 @@ tui/result
 *.crt
 
 # Build artifacts and external deps
-libsilent/
+libsilent/build/
 nohup.out
+web-react/test-results/

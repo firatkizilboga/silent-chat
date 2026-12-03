@@ -5,7 +5,9 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-find_package(OpenSSL REQUIRED)
+set(LIBSILENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libsilent" CACHE PATH "Path to libsilent source directory")
+add_subdirectory("${LIBSILENT_DIR}" libsilent-build)
+find_package(OpenSSL 3.5 REQUIRED)
 find_package(CURL REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(nlohmann_json 3.2.0 REQUIRED)
@@ -23,6 +25,7 @@ target_link_libraries(schatui PRIVATE
     ftxui::screen
     ftxui::dom
     ftxui::component
+    silent
     OpenSSL::SSL
     OpenSSL::Crypto
     CURL::libcurl
@@ -46,6 +49,7 @@ target_link_libraries(schatui-ssh-server PRIVATE
     ftxui::screen
     ftxui::dom
     ftxui::component
+    silent
     OpenSSL::SSL
     OpenSSL::Crypto
     CURL::libcurl

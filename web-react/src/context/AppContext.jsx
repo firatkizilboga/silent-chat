@@ -1,3 +1,4 @@
+import { identity, releaseIdentity, releaseAllIdentities } from '../lib/silent.js';
 /**
  * SilentChat - App Context
  * Global state management with React Context + useReducer
@@ -5,10 +6,9 @@
 /* eslint-disable react-refresh/only-export-components */
 
 import { createContext, useContext, useReducer, useEffect, useLayoutEffect, useRef } from 'react';
-import { loadState, saveState as persistState, db, loadKeys, saveKeys, saveSessionKeys, loadPeerMessages } from '../lib/storage.js';
-import { registerAndLogin, refreshToken, pollMessages, connectWebSocket, sendWebSocketPing, sendWebSocketCommand, handleIncomingMessage, processTextOrFileMessage } from '../lib/api.js';
+import { loadState, saveState as persistState, db, loadKeys, saveKeys, loadPeerMessages } from '../lib/storage.js';
+import { registerAndLogin, refreshToken, pollMessages, connectWebSocket, sendWebSocketPing, sendWebSocketCommand, handleIncomingMessage } from '../lib/api.js';
 import { generateSalt, deriveAtRestKey } from '../lib/crypto.js';
-import { arrayBufferToPem, pemToArrayBuffer } from '../lib/utils.js';
 
 export const AppContext = createContext(null);
 const PAGE_SIZE = 20;
@@ -26,10 +26,8 @@ const initialState = {
     needsPassphraseSetup: false, // new user: needs to set passphrase
     savedAlias: null,
 
-    // Session
+    // Peers
     peerPublicKeys: {},
-    activeSessions: {},
-    pendingMessages: {},
 
     // UI
     currentPeer: null,
@@ -213,9 +211,6 @@ function appReducer(state, action) {
         case 'SET_PEER_KEY':
             return { ...state, peerPublicKeys: { ...state.peerPublicKeys, [action.peer]: action.key } };
 
-        case 'SET_SESSION':
-            return { ...state, activeSessions: { ...state.activeSessions, [action.peer]: action.key } };
-
         case 'ADD_SEEN_SIGNATURE': {
             const newSigs = new Set(state.seenSignatures);
             newSigs.add(action.signature);
@@ -224,16 +219,6 @@ function appReducer(state, action) {
 
         case 'SET_LAST_MESSAGE_ID':
             return { ...state, lastMessageId: action.id };
-
-        case 'ADD_PENDING': {
-            const pending = state.pendingMessages[action.peer] || [];
-            return { ...state, pendingMessages: { ...state.pendingMessages, [action.peer]: [...pending, action.message] } };
-        }
-
-        case 'CLEAR_PENDING': {
-            const { [action.peer]: _, ...rest } = state.pendingMessages;
-            return { ...state, pendingMessages: rest };
-        }
 
         default:
             return state;
@@ -251,9 +236,18 @@ export function AppProvider({ children }) {
     // Persist state on changes
     useEffect(() => {
         if (state.isLoggedIn && state.alias && state.atRestKey) {
-            persistState(state, state.atRestKey);
+            persistState(
+                {
+                    alias: state.alias,
+                    token: state.token,
+                    seenSignatures: state.seenSignatures,
+                    lastMessageId: state.lastMessageId,
+                    currentPeer: state.currentPeer
+                },
+                state.atRestKey
+            );
         }
-    }, [state.messages, state.seenSignatures, state.lastMessageId, state.activeSessions, state.pendingMessages, state.isLoggedIn, state.alias, state.atRestKey]);
+    }, [state.messages, state.alias, state.token, state.seenSignatures, state.lastMessageId, state.currentPeer, state.isLoggedIn, state.atRestKey]);
 
     useLayoutEffect(() => {
         if (!state.isLoggedIn || !state.atRestKey || !state.currentPeer) {
@@ -377,7 +371,7 @@ export function AppProvider({ children }) {
                 await db.init();
                 const alias = await db.getConfig('alias');
                 if (alias) {
-                    const salt = await db.getSalt();
+                    const salt = await db.getSalt(alias);
                     if (salt) {
                         // Encrypted data — wait for passphrase
                         dispatch({ type: 'NEEDS_PASSPHRASE', alias });
@@ -406,35 +400,27 @@ export function AppProvider({ children }) {
         init();
     }, []);
 
-    // Process pending messages when session is available
-    useEffect(() => {
-        Object.keys(state.activeSessions).forEach(peer => {
-            const pending = state.pendingMessages[peer];
-            if (pending && pending.length > 0) {
-                const session = state.activeSessions[peer];
-                pending.forEach(async (msg) => {
-                    await processTextOrFileMessage(msg, peer, session, dispatch, state);
-                });
-                dispatch({ type: 'CLEAR_PENDING', peer });
-            }
-        });
-    }, [state.activeSessions, state.pendingMessages]);
-
     // Unlock for returning users
     const unlockWithPassphrase = async (passphrase) => {
         dispatch({ type: 'LOGIN_STATUS', status: 'Unlocking...' });
         try {
-            const salt = await db.getSalt();
+            await db.init();
+            const pendingAlias = stateRef.current.alias || await db.getConfig('alias');
+            const salt = await db.getSalt(pendingAlias);
             if (!salt) throw new Error('No encryption salt found — data may be corrupted.');
             const key = await deriveAtRestKey(passphrase, salt);
             const savedState = await loadState(key);
             if (!savedState) throw new Error('No saved state found.');
             const loadedKeys = await loadKeys(savedState.alias, key);
             if (!loadedKeys) throw new Error('Could not load encryption keys.');
+            let token = savedState.token;
+            if (!token) {
+                token = await refreshToken(savedState.alias, loadedKeys.keyPair);
+            }
             dispatch({
                 type: 'RESTORE_STATE',
                 atRestKey: key,
-                savedState: { ...savedState, keyPair: loadedKeys.keyPair, publicKeyPem: loadedKeys.publicKeyPem }
+                savedState: { ...savedState, token, keyPair: loadedKeys.keyPair, publicKeyPem: loadedKeys.publicKeyPem }
             });
         } catch (e) {
             if (e.message === 'WRONG_PASSPHRASE') {
@@ -449,28 +435,37 @@ export function AppProvider({ children }) {
     const setupPassphrase = async (passphrase) => {
         dispatch({ type: 'LOGIN_STATUS', status: 'Encrypting your data...' });
         try {
+            const alias = stateRef.current.alias;
             const salt = generateSalt();
-            await db.setSalt(salt);
+            await db.setSalt(salt, alias);
             const key = await deriveAtRestKey(passphrase, salt);
             // Migrate any existing plaintext data
             await db.migrateToEncrypted(key);
-            // Re-save keys and sessions encrypted
-            await saveKeys(stateRef.current.alias, stateRef.current.keyPair, key);
-            await saveSessionKeys(stateRef.current.activeSessions, key);
+            // Save identity keys encrypted
+            await saveKeys(alias, stateRef.current.keyPair, key);
             dispatch({ type: 'SET_AT_REST_KEY', key });
         } catch (e) {
             dispatch({ type: 'LOGIN_ERROR', error: 'Failed to set passphrase: ' + e.message });
         }
     };
 
-    const login = async (alias) => {
+    const login = async (alias, importedIdentity = null) => {
         dispatch({ type: 'LOGIN_STATUS', status: 'Connecting...' });
         try {
-            // If encrypted keys exist locally for this alias, unlock with passphrase
-            // instead of re-registering (which would generate mismatched keys)
+            await db.init();
+            // If encrypted keys exist locally for this alias (including legacy unkeyed 'keys'),
+            // unlock with passphrase instead of re-registering or overwriting.
             const existingKeys = await db.getConfig(`keys_${alias}`);
-            const salt = await db.getSalt();
-            if (existingKeys?.encrypted && salt) {
+            const legacyKeys = !existingKeys ? await db.getConfig('keys') : null;
+            const hasEncrypted = Boolean(
+                existingKeys?.encrypted ||
+                (legacyKeys?.encrypted && (!legacyKeys.alias || legacyKeys.alias === alias))
+            );
+            const salt = await db.getSalt(alias);
+            if (hasEncrypted && salt) {
+                if (importedIdentity) {
+                    throw new Error(`An encrypted identity for '${alias}' already exists. Unlock or clear it before importing.`);
+                }
                 await db.setConfig('alias', alias);
                 dispatch({ type: 'NEEDS_PASSPHRASE', alias });
                 return;
@@ -478,15 +473,17 @@ export function AppProvider({ children }) {
 
             const { keyPair, publicKeyPem, token } = await registerAndLogin(
                 alias,
-                (status) => dispatch({ type: 'LOGIN_STATUS', status })
+                (status) => dispatch({ type: 'LOGIN_STATUS', status }),
+                importedIdentity
             );
 
-            // Save keys unencrypted for now (passphrase setup comes next)
-            await saveKeys(alias, keyPair, null);
-
+            // Keep keys strictly in memory until setupPassphrase() encrypts them to IndexedDB.
             dispatch({ type: 'LOGIN_SUCCESS', alias, token, keyPair, publicKeyPem });
             dispatch({ type: 'NEEDS_PASSPHRASE_SETUP' });
         } catch (e) {
+            if (importedIdentity?.keyPair?.secret) {
+                await releaseIdentity(importedIdentity.keyPair.secret).catch(() => {});
+            }
             if (e.message === 'KEYS_ENCRYPTED') {
                 await db.setConfig('alias', alias);
                 dispatch({ type: 'NEEDS_PASSPHRASE', alias });
@@ -498,6 +495,7 @@ export function AppProvider({ children }) {
 
     const logout = async () => {
         try {
+            await releaseAllIdentities();
             await db.init();
             await db.clearSession();
         } catch (e) {
@@ -653,11 +651,9 @@ export function AppProvider({ children }) {
 
     const exportIdentity = async () => {
         const { alias, keyPair } = stateRef.current;
-        if (!alias || !keyPair) return;
-        const privatePem = arrayBufferToPem(keyPair.privateKeyPkcs8, 'PRIVATE KEY');
-        const publicPem = arrayBufferToPem(keyPair.publicKeySpki, 'PUBLIC KEY');
-        const pem = `# SilentChat identity: ${alias}\n${privatePem}\n${publicPem}`;
-        const blob = new Blob([pem], { type: 'application/x-pem-file' });
+        if (!alias || !keyPair?.secret) return;
+        const content = `# SilentChat identity: ${alias}\n${keyPair.secret}\n`;
+        const blob = new Blob([content], { type: 'text/plain' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -673,18 +669,13 @@ export function AppProvider({ children }) {
             if (!aliasMatch) throw new Error('Invalid identity file — missing alias comment.');
             const alias = aliasMatch[1].trim();
 
-            const privatePemMatch = fileContent.match(/-----BEGIN PRIVATE KEY-----[\s\S]+?-----END PRIVATE KEY-----/);
-            const publicPemMatch = fileContent.match(/-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/);
-            if (!privatePemMatch || !publicPemMatch) throw new Error('Invalid identity file — missing key blocks.');
-
-            const privateKeyPkcs8 = pemToArrayBuffer(privatePemMatch[0]);
-            const publicKeySpki = pemToArrayBuffer(publicPemMatch[0]);
-
-            await db.setConfig('alias', alias);
-            await saveKeys(alias, { privateKeyPkcs8, publicKeySpki }, null);
-
-            // login() will find the restored keys and authenticate
-            await login(alias);
+            const seed = fileContent.split(/\r?\n/)[1]?.trim();
+            if (!seed?.startsWith('sc2:')) {
+                throw new Error('Unsupported identity file — only post-quantum sc2: identities are supported.');
+            }
+            const pair = await identity(seed);
+            // Keep imported v2 seed in memory only until passphrase encryption completes.
+            await login(alias, { keyPair: pair, publicKeyPem: pair.public });
         } catch (e) {
             dispatch({ type: 'LOGIN_ERROR', error: e.message });
         }

@@ -1,185 +1,176 @@
-from fastapi.testclient import TestClient
-import pytest
-import secrets
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa, padding
-from cryptography.hazmat.primitives import hashes
 import base64
+import secrets
 
-# --- Helper Functions ---
+import pytest
+from fastapi.testclient import TestClient
+
+from app.services.silent_lib import (
+    SILENT_AUTH_LOGIN,
+    SILENT_AUTH_REGISTER,
+    SILENT_SUITE_DEFAULT,
+    auth_sign,
+    generate_keypair,
+)
+
+
 def unique_alias(prefix="user"):
     return f"{prefix}_{secrets.token_hex(4)}"
 
 
-def generate_rsa_keys():
-    """Generates a new RSA private and public key pair."""
-    private_key = rsa.generate_private_key(
-        public_exponent=65537,
-        key_size=2048,
-    )
-    public_key = private_key.public_key()
-    return private_key, public_key
+def generate_v2_keys(suite: int = SILENT_SUITE_DEFAULT):
+    """Generates a new libsilent v2 (secret_bytes, public_bundle_bytes) pair."""
+    return generate_keypair(suite)
 
-def serialize_public_key(public_key):
-    """Serializes a public key to the PEM format."""
-    return public_key.public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo
-    ).decode('utf-8')
 
-def sign_message(private_key, message: bytes):
-    """Signs a message with a private key."""
-    return private_key.sign(
-        message,
-        padding.PKCS1v15(),
-        hashes.SHA256()
-    )
+def serialize_public_key(public_bundle: bytes) -> str:
+    """Serializes a raw libsilent public bundle to sc2: format."""
+    return "sc2:" + base64.b64encode(public_bundle).decode("ascii")
 
-# --- Pytest Fixtures ---
+
+def sign_auth_challenge(secret: bytes, purpose: int, alias: str, nonce: bytes) -> bytes:
+    """Signs a registration or login challenge via libsilent."""
+    return auth_sign(secret, purpose, alias.encode("utf-8"), nonce)
+
 
 @pytest.fixture(scope="function")
 def registered_user(client: TestClient):
-    """Fixture to create a new user and register them, returning their keys and alias."""
-    private_key, public_key = generate_rsa_keys()
+    """Fixture to create and register a v2 user, returning keys and alias."""
+    secret_key, public_bundle = generate_v2_keys()
     alias = unique_alias("fixture")
-    
-    # Get challenge
+
     response = client.post("/auth/register-challenge", json={"alias": alias})
     assert response.status_code == 200
-    nonce = response.json()["nonce"].encode('utf-8')
-    
-    # Sign challenge
-    signature = sign_message(private_key, nonce)
-    
-    # Complete registration
+    nonce = response.json()["nonce"].encode("utf-8")
+
+    signature = sign_auth_challenge(secret_key, SILENT_AUTH_REGISTER, alias, nonce)
+
     response = client.post(
         "/auth/register-complete",
         json={
             "alias": alias,
-            "nonce": nonce.decode('utf-8'),
-            "publicKey": serialize_public_key(public_key),
-            "signedNonce": base64.b64encode(signature).decode('utf-8'),
-        }
+            "nonce": nonce.decode("utf-8"),
+            "publicKey": serialize_public_key(public_bundle),
+            "signedNonce": base64.b64encode(signature).decode("ascii"),
+        },
     )
     assert response.status_code == 201
-    
-    return {"private_key": private_key, "public_key": public_key, "alias": alias}
 
+    return {"secret_key": secret_key, "public_key": public_bundle, "alias": alias}
 
-# --- Test Functions ---
 
 def test_health_check(client: TestClient):
-    """Tests the root endpoint."""
     response = client.get("/")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
+
 def test_register_challenge_endpoint_succeeds(client: TestClient):
-    """Tests that the register-challenge endpoint now returns a 200 OK."""
     alias = unique_alias("challenge")
     response = client.post("/auth/register-challenge", json={"alias": alias})
     assert response.status_code == 200
     assert "nonce" in response.json()
 
+
 def test_full_registration_flow(client: TestClient):
-    """Tests the full registration flow from scratch."""
-    private_key, public_key = generate_rsa_keys()
-    public_key_pem = serialize_public_key(public_key)
+    secret_key, public_bundle = generate_v2_keys()
     alias = unique_alias("full_flow")
 
     response = client.post("/auth/register-challenge", json={"alias": alias})
     assert response.status_code == 200
-    nonce = response.json()["nonce"].encode('utf-8')
+    nonce = response.json()["nonce"].encode("utf-8")
 
-    signature = sign_message(private_key, nonce)
+    signature = sign_auth_challenge(secret_key, SILENT_AUTH_REGISTER, alias, nonce)
 
     response = client.post(
         "/auth/register-complete",
         json={
             "alias": alias,
-            "nonce": nonce.decode('utf-8'),
-            "publicKey": public_key_pem,
-            "signedNonce": base64.b64encode(signature).decode('utf-8'),
-        }
+            "nonce": nonce.decode("utf-8"),
+            "publicKey": serialize_public_key(public_bundle),
+            "signedNonce": base64.b64encode(signature).decode("ascii"),
+        },
     )
     assert response.status_code == 201
     assert response.json()["message"] == "User registered successfully"
 
 
-def test_login_flow(client: TestClient, registered_user):
-    """
-    Tests the full login flow for an existing user.
-    """
-    alias = registered_user["alias"]
-    private_key = registered_user["private_key"]
+def test_legacy_pem_public_key_rejected(client: TestClient):
+    """Legacy non-sc2 PEM keys are rejected outright."""
+    alias = unique_alias("legacy_pem")
+    response = client.post("/auth/register-challenge", json={"alias": alias})
+    assert response.status_code == 200
+    nonce = response.json()["nonce"]
 
-    # 1. Get a login challenge
+    response = client.post(
+        "/auth/register-complete",
+        json={
+            "alias": alias,
+            "nonce": nonce,
+            "publicKey": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----",
+            "signedNonce": base64.b64encode(b"legacy").decode("ascii"),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_login_flow(client: TestClient, registered_user):
+    alias = registered_user["alias"]
+    secret_key = registered_user["secret_key"]
+
     response = client.post("/auth/login-challenge", json={"alias": alias})
     assert response.status_code == 200
-    challenge = response.json()["nonce"].encode('utf-8')
+    challenge = response.json()["nonce"].encode("utf-8")
 
-    # 2. Sign the challenge
-    signed_challenge = sign_message(private_key, challenge)
+    signed_challenge = sign_auth_challenge(secret_key, SILENT_AUTH_LOGIN, alias, challenge)
 
-    # 3. Complete login to get JWT
     response = client.post(
         "/auth/login-complete",
         json={
             "alias": alias,
-            "nonce": challenge.decode('utf-8'),
-            "signedChallenge": base64.b64encode(signed_challenge).decode('utf-8')
-        }
+            "nonce": challenge.decode("utf-8"),
+            "signedChallenge": base64.b64encode(signed_challenge).decode("ascii"),
+        },
     )
     assert response.status_code == 200
     assert "token" in response.json()
 
-# --- Security and Failure Tests ---
 
 def test_register_with_bad_signature(client: TestClient):
-    """Tests that registration fails if the nonce signature is invalid."""
-    private_key, public_key = generate_rsa_keys()
+    _, public_bundle = generate_v2_keys()
     alias = unique_alias("bad_sig")
 
-    # Get a real challenge
     response = client.post("/auth/register-challenge", json={"alias": alias})
     assert response.status_code == 200
-    
-    # Send a garbage signature
-    bad_signature = base64.b64encode(b"this is not a valid signature").decode('utf-8')
+
+    bad_signature = base64.b64encode(b"this is not a valid signature").decode("ascii")
 
     response = client.post(
         "/auth/register-complete",
         json={
             "alias": alias,
             "nonce": response.json()["nonce"],
-            "publicKey": serialize_public_key(public_key),
+            "publicKey": serialize_public_key(public_bundle),
             "signedNonce": bad_signature,
-        }
+        },
     )
-    assert response.status_code == 401 # Unauthorized
+    assert response.status_code == 401
+
 
 def test_login_with_bad_signature(client: TestClient, registered_user):
-    """Tests that login fails if the challenge signature is invalid."""
     alias = registered_user["alias"]
 
-    # Get a real login challenge
     response = client.post("/auth/login-challenge", json={"alias": alias})
     assert response.status_code == 200
     nonce = response.json()["nonce"]
 
-    # Send a garbage signature
-    bad_signature = base64.b64encode(b"this is not a valid signature").decode('utf-8')
+    bad_signature = base64.b64encode(b"this is not a valid signature").decode("ascii")
 
     response = client.post(
         "/auth/login-complete",
         json={
             "alias": alias,
             "nonce": nonce,
-            "signedChallenge": bad_signature
-        }
+            "signedChallenge": bad_signature,
+        },
     )
-    assert response.status_code == 401 # Unauthorized
-
-
-    
-
+    assert response.status_code == 401

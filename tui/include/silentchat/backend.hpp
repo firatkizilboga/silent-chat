@@ -25,8 +25,8 @@ namespace silentchat {
 
 class Backend {
 public:
-    Backend() {
-        http_.setBaseUrl(SERVER_URL);
+    explicit Backend(const std::string& serverUrl = SERVER_URL) {
+        http_.setBaseUrl(serverUrl);
         appDB_ = std::make_unique<AppDB>();
         if (!appDB_->init()) {
             LOG_ERROR("Backend", "Failed to initialize AppDB");
@@ -35,15 +35,20 @@ public:
 
     ~Backend() {
         stopPolling();
+        cleanseSessionSecrets();
     }
 
     bool registerAndLogin(const std::string& alias) {
         namespace fs = std::filesystem;
         LOG_INFO("Backend", "Starting registerAndLogin for alias: " + alias);
+        if (alias.empty() || alias == "." || alias == ".." || alias.size() > 64 ||
+            alias.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._:-") != std::string::npos) return false;
+        peerPublicKeys_.clear();
+        cleanseSessionSecrets();
         alias_ = alias;
 
         fs::path userDir = getUserDir(alias_);
-        fs::create_directories(userDir);
+        createPrivateDir(userDir);
         LOG_DEBUG("Backend", "User directory: " + userDir.string());
 
         fs::path dbPath = userDir / "chat.db";
@@ -53,6 +58,7 @@ public:
         bool hasKeys = loadState();
         LOG_INFO("Backend", hasKeys ? "Existing keys loaded" : "No existing keys found");
 
+        if (!hasKeys && fs::exists(userDir / "private_key.pem")) return false;
         if (!hasKeys) {
             LOG_INFO("Backend", "Generating new key pair...");
             if (!crypto_.generateKeyPair()) {
@@ -70,11 +76,14 @@ public:
 
             json regChallengeJson = json::parse(regChallenge.body);
             std::string nonce = regChallengeJson["nonce"];
-            std::string signedNonce = crypto_.sign(nonce);
+            // Persist the seed before the server can accept the new identity.
+            if (!crypto_.saveKeys((userDir / "private_key.pem").string(),
+                                  (userDir / "public_key.pem").string())) return false;
+            std::string signedNonce = crypto_.signChallenge(nonce, alias, true);
 
             auto regComplete = http_.post("/auth/register-complete", {
                 {"alias", alias},
-                {"publicKey", crypto_.getPublicKeyPEM()},
+                {"publicKey", crypto_.getPublicKey()},
                 {"nonce", nonce},
                 {"signedNonce", signedNonce}
             });
@@ -96,11 +105,11 @@ public:
 
             json regChallengeJson = json::parse(regChallenge.body);
             std::string nonce = regChallengeJson["nonce"];
-            std::string signedNonce = crypto_.sign(nonce);
+            std::string signedNonce = crypto_.signChallenge(nonce, alias, true);
 
             auto regComplete = http_.post("/auth/register-complete", {
                 {"alias", alias},
-                {"publicKey", crypto_.getPublicKeyPEM()},
+                {"publicKey", crypto_.getPublicKey()},
                 {"nonce", nonce},
                 {"signedNonce", signedNonce}
             });
@@ -120,7 +129,7 @@ public:
             ? loginChallengeJson["challenge"].get<std::string>()
             : loginChallengeJson["nonce"].get<std::string>();
 
-        std::string signedChallenge = crypto_.sign(challenge);
+        std::string signedChallenge = crypto_.signChallenge(challenge, alias, false);
 
         auto loginComplete = http_.post("/auth/login-complete", {
             {"alias", alias},
@@ -149,39 +158,24 @@ public:
     const std::string& getAlias() const { return alias_; }
 
     bool sendMessage(const std::string& target, const std::string& text) {
-        if (activeSessions_.find(target) == activeSessions_.end()) {
-            if (!fetchPeerKey(target)) return false;
-
-            auto aesKey = Crypto::generateAESKey();
-            activeSessions_[target] = aesKey;
-
-            std::string aesKeyStr(aesKey.begin(), aesKey.end());
-            std::string encryptedKey = crypto_.rsaEncrypt(aesKeyStr, peerPublicKeys_[target]);
-            std::string keySignature = crypto_.sign(encryptedKey);
-
-            http_.post("/messages", {
-                {"recipientAlias", target},
-                {"type", "KEY_EXCHANGE"},
-                {"encryptedMessage", encryptedKey},
-                {"signature", keySignature}
-            });
-        }
-
-        std::string encryptedMsg = Crypto::aesEncrypt(text, activeSessions_[target]);
-        std::string signature = crypto_.sign(encryptedMsg);
+        std::lock_guard lock(sessionMutex_);
+        if (!crypto_.hasIdentity()) return false;
+        if (!peerPublicKeys_.contains(target) && !fetchPeerKey(target)) return false;
+        std::string encryptedMsg, signature;
+        if (!crypto_.sealText(peerPublicKeys_[target], text, encryptedMsg, signature)) return false;
 
         auto now = std::chrono::duration<double>(
             std::chrono::system_clock::now().time_since_epoch()
         ).count();
-        db_->addMessage(signature, target, "Me", text, now, 0);
-
-        http_.post("/messages", {
+        auto response = http_.post("/messages", {
             {"recipientAlias", target},
             {"type", "TEXT"},
             {"encryptedMessage", encryptedMsg},
             {"signature", signature}
         });
 
+        if (!response.success()) return false;
+        db_->addMessage(signature, target, "Me", text, now, 0);
         return true;
     }
 
@@ -252,62 +246,100 @@ private:
         return true;
     }
 
+    void cleanseSessionSecrets() {
+        if (!jwt_.empty()) {
+            OPENSSL_cleanse(jwt_.data(), jwt_.size());
+            jwt_.clear();
+        }
+    }
+
+    static void createPrivateDir(const std::filesystem::path& dir) {
+        namespace fs = std::filesystem;
+        if (dir.empty()) return;
+        std::error_code ec;
+        if (dir.has_parent_path() && !fs::exists(dir.parent_path(), ec)) {
+            createPrivateDir(dir.parent_path());
+        }
+        if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+            fs::create_directories(dir, ec);
+        }
+        (void)chmod(dir.c_str(), 0700);
+    }
+
     void saveState() {
         namespace fs = std::filesystem;
         fs::path userDir = getUserDir(alias_);
-        fs::create_directories(userDir);
-        crypto_.saveKeys((userDir / "private_key.pem").string(),
-                         (userDir / "public_key.pem").string());
+        createPrivateDir(userDir);
         if (!jwt_.empty()) {
-            std::ofstream tokenFile(userDir / "token.txt");
-            tokenFile << jwt_;
+            std::string tokenPath = (userDir / "token.txt").string();
+            std::string tmpPath = tokenPath + ".XXXXXX";
+            int fd = mkstemp(tmpPath.data());
+            if (fd >= 0) {
+                (void)fchmod(fd, 0600);
+                bool ok = Crypto::writeAllFd(fd, jwt_.data(), jwt_.size());
+                if (close(fd) != 0) ok = false;
+                if (!ok || rename(tmpPath.c_str(), tokenPath.c_str()) != 0) {
+                    unlink(tmpPath.c_str());
+                }
+            }
         }
     }
 
     bool fetchPeerKey(const std::string& target) {
+        if (!crypto_.hasIdentity()) return false;
         auto response = http_.get("/keys/" + target);
         if (!response.success()) return false;
         json responseJson = json::parse(response.body);
-        peerPublicKeys_[target] = responseJson["publicKey"];
+        if (!responseJson.contains("publicKey") || !responseJson["publicKey"].is_string()) return false;
+        std::string key = responseJson["publicKey"].get<std::string>();
+        if (!key.starts_with("sc2:") || !crypto_.validatePeerPublicKey(key)) return false;
+        if (!db_->pinPeerKey(target, key)) return false;
+        peerPublicKeys_[target] = std::move(key);
         return true;
     }
 
     std::set<std::string> decryptIncoming(const json& messages) {
+        std::lock_guard lock(sessionMutex_);
         std::set<std::string> newChats;
         int64_t maxId = db_->getLastMessageId();
 
         for (const auto& m : messages) {
-            std::string sender         = m.value("senderAlias", "Unknown");
-            std::string signature      = m["signature"];
-            std::string encryptedMessage = m["encryptedMessage"];
-            std::string type           = m["type"];
-            int64_t msgId              = m.value("id", int64_t(0));
+            if (!m.is_object() ||
+                !m.contains("signature") || !m["signature"].is_string() ||
+                !m.contains("encryptedMessage") || !m["encryptedMessage"].is_string() ||
+                !m.contains("type") || !m["type"].is_string()) {
+                continue;
+            }
+            std::string sender           = m.value("senderAlias", "Unknown");
+            std::string signature        = m["signature"].get<std::string>();
+            std::string encryptedMessage = m["encryptedMessage"].get<std::string>();
+            std::string type             = m["type"].get<std::string>();
+            int64_t msgId                = m.value("id", int64_t(0));
 
-            if (msgId > maxId) maxId = msgId;
-            if (sender == alias_) continue;
-
-            if (peerPublicKeys_.find(sender) == peerPublicKeys_.end()) {
-                if (!fetchPeerKey(sender)) continue;
+            if (sender == alias_) {
+                if (msgId > maxId) maxId = msgId;
+                continue;
             }
 
-            if (!crypto_.verify(encryptedMessage, signature, peerPublicKeys_[sender])) continue;
-
-            if (type == "KEY_EXCHANGE") {
-                std::string decryptedKey = crypto_.rsaDecrypt(encryptedMessage);
-                if (!decryptedKey.empty())
-                    activeSessions_[sender] = std::vector<uint8_t>(decryptedKey.begin(), decryptedKey.end());
-            } else if (type == "TEXT") {
-                if (activeSessions_.find(sender) != activeSessions_.end()) {
-                    auto decrypted = Crypto::aesDecrypt(encryptedMessage, activeSessions_[sender]);
-                    if (decrypted) {
-                        double timestamp = m.value("timestamp",
-                            std::chrono::duration<double>(
-                                std::chrono::system_clock::now().time_since_epoch()
-                            ).count());
-                        if (db_->addMessage(signature, sender, sender, *decrypted, timestamp, msgId))
-                            newChats.insert(sender);
-                    }
+            if (peerPublicKeys_.find(sender) == peerPublicKeys_.end()) {
+                if (!fetchPeerKey(sender)) {
+                    // Abort batch on transient key-fetch failure so we do not
+                    // advance the watermark past an unprocessed message.
+                    break;
                 }
+            }
+
+            if (msgId > maxId) maxId = msgId;
+
+            if (!crypto_.hasIdentity() || type != "TEXT") continue;
+            auto text = crypto_.openText(peerPublicKeys_[sender], encryptedMessage, signature);
+            if (text) {
+                double timestamp = m.value("timestamp",
+                    std::chrono::duration<double>(
+                        std::chrono::system_clock::now().time_since_epoch()
+                    ).count());
+                if (db_->addMessage(signature, sender, sender, *text, timestamp, msgId))
+                    newChats.insert(sender);
             }
         }
 
@@ -322,8 +354,8 @@ private:
     std::unique_ptr<Database> db_;
     std::unique_ptr<AppDB> appDB_;
 
+    std::mutex sessionMutex_;
     std::map<std::string, std::string> peerPublicKeys_;
-    std::map<std::string, std::vector<uint8_t>> activeSessions_;
 
     std::atomic<bool> polling_{false};
     std::thread pollThread_;

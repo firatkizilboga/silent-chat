@@ -51,6 +51,10 @@
           '';
         };
 
+        # Pure Nix flakes cannot reference parent paths (../.) outside the flake
+        # root. Use the devShell (`nix develop ./tui`) to build against
+        # ../libsilent, or pass -DLIBSILENT_DIR=<path> when packaging from the
+        # repository root.
         packages.default = pkgs.stdenv.mkDerivation {
           pname = "schatui";
           version = "1.0.0";

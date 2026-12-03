@@ -54,7 +54,7 @@ class Database:
             
             await conn.commit()
 
-    async def add_user(self, user_data: Dict[str, Any]):
+    async def add_user(self, user_data: Dict[str, Any]) -> bool:
         async with aiosqlite.connect(self.db_name) as conn:
             try:
                 await conn.execute(
@@ -62,9 +62,9 @@ class Database:
                     (user_data['alias'], user_data['publicKey'])
                 )
                 await conn.commit()
+                return True
             except aiosqlite.IntegrityError:
-                # User might already exist, caller should check or handle distinctness
-                pass
+                return False
 
     async def get_user(self, alias: str) -> Optional[Dict[str, Any]]:
         async with aiosqlite.connect(self.db_name) as conn:

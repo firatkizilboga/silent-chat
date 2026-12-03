@@ -1,50 +1,46 @@
 from fastapi.testclient import TestClient
 import pytest
-from tests.test_auth import generate_rsa_keys, sign_message, serialize_public_key, unique_alias
+from app.services.silent_lib import SILENT_AUTH_LOGIN, SILENT_AUTH_REGISTER
+from tests.test_auth import generate_v2_keys, sign_auth_challenge, serialize_public_key, unique_alias
 import base64
 
 # --- Reused Fixtures/Helpers ---
 
 @pytest.fixture(scope="function")
 def registered_alice(client: TestClient):
-    private_key, public_key = generate_rsa_keys()
+    secret_key, public_key = generate_v2_keys()
     alias = unique_alias("alice")
-    # Full registration for Alice
     resp = client.post("/auth/register-challenge", json={"alias": alias})
     nonce = resp.json()['nonce'].encode('utf-8')
-    sig = sign_message(private_key, nonce)
+    sig = sign_auth_challenge(secret_key, SILENT_AUTH_REGISTER, alias, nonce)
     client.post("/auth/register-complete", json={
         "alias": alias,
         "nonce": nonce.decode('utf-8'),
         "publicKey": serialize_public_key(public_key),
         "signedNonce": base64.b64encode(sig).decode('utf-8')
     })
-    return {"private_key": private_key, "public_key": public_key, "alias": alias}
+    return {"secret_key": secret_key, "public_key": public_key, "alias": alias}
 
 @pytest.fixture(scope="function")
 def registered_bob(client: TestClient):
-    private_key, public_key = generate_rsa_keys()
+    secret_key, public_key = generate_v2_keys()
     alias = unique_alias("bob")
-    # Full registration for Bob
     resp = client.post("/auth/register-challenge", json={"alias": alias})
     nonce = resp.json()['nonce'].encode('utf-8')
-    sig = sign_message(private_key, nonce)
+    sig = sign_auth_challenge(secret_key, SILENT_AUTH_REGISTER, alias, nonce)
     client.post("/auth/register-complete", json={
         "alias": alias,
         "nonce": nonce.decode('utf-8'),
         "publicKey": serialize_public_key(public_key),
         "signedNonce": base64.b64encode(sig).decode('utf-8')
     })
-    return {"private_key": private_key, "public_key": public_key, "alias": alias}
+    return {"secret_key": secret_key, "public_key": public_key, "alias": alias}
 
 
 def get_jwt_for_user(client: TestClient, user_details):
-    # Get login challenge
     resp = client.post("/auth/login-challenge", json={"alias": user_details["alias"]})
     nonce = resp.json()["nonce"].encode('utf-8')
-    # Sign challenge
-    sig = sign_message(user_details["private_key"], nonce)
-    # Complete login
+    sig = sign_auth_challenge(user_details["secret_key"], SILENT_AUTH_LOGIN, user_details["alias"], nonce)
     resp = client.post("/auth/login-complete", json={
         "alias": user_details["alias"],
         "nonce": nonce.decode('utf-8'),

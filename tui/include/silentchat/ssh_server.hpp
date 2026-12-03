@@ -35,7 +35,7 @@ inline bool ensureHostKey(const std::string& keyPath) {
     fs::create_directories(fs::path(keyPath).parent_path(), ec);
     if (ec) return false;
     ssh_key key = nullptr;
-    if (ssh_pki_generate(SSH_KEYTYPE_RSA, 4096, &key) != SSH_OK) return false;
+    if (ssh_pki_generate(SSH_KEYTYPE_ED25519, 0, &key) != SSH_OK) return false;
     int rc = ssh_pki_export_privkey_file(key, nullptr, nullptr, nullptr, keyPath.c_str());
     ssh_key_free(key);
     return rc == SSH_OK;
@@ -254,7 +254,7 @@ inline void runSSHServer(uint16_t port,
 
     ssh_bind bind = ssh_bind_new();
     ssh_bind_options_set(bind, SSH_BIND_OPTIONS_BINDPORT, &port);
-    ssh_bind_options_set(bind, SSH_BIND_OPTIONS_RSAKEY,   keyPath.c_str());
+    ssh_bind_options_set(bind, SSH_BIND_OPTIONS_HOSTKEY,  keyPath.c_str());
 
     if (ssh_bind_listen(bind) < 0) {
         std::string err = ssh_get_error(bind);

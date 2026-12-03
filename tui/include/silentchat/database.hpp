@@ -7,6 +7,9 @@
 #include <stdexcept>
 
 #include <sqlite3.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace silentchat {
 
@@ -22,10 +25,23 @@ struct Message {
 class Database {
 public:
     explicit Database(const std::string& dbPath) {
+        // Pre-create with 0600 before sqlite3_open() to eliminate post-create chmod race.
+        int fd = open(dbPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            (void)fchmod(fd, 0600);
+            close(fd);
+        }
         if (sqlite3_open(dbPath.c_str(), &db_) != SQLITE_OK) {
+            if (db_) { sqlite3_close(db_); db_ = nullptr; }
             throw std::runtime_error("Failed to open database: " + dbPath);
         }
-        initDb();
+        try {
+            initDb();
+        } catch (...) {
+            sqlite3_close(db_);
+            db_ = nullptr;
+            throw;
+        }
     }
 
     ~Database() {
@@ -85,6 +101,21 @@ public:
             peers.push_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0)));
         sqlite3_finalize(stmt);
         return peers;
+    }
+
+    bool pinPeerKey(const std::string& alias, const std::string& publicKey) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string key = "peerKey:" + alias;
+        // A conflicting pin cannot be replaced, even by another client process.
+        const char* sql = "INSERT INTO config(key,value) VALUES (?1,?2) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value=excluded.value";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+        sqlite3_bind_text(stmt, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, publicKey.c_str(), -1, SQLITE_TRANSIENT);
+        bool matched = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
+        sqlite3_finalize(stmt);
+        return matched;
     }
 
     int64_t getLastMessageId() {

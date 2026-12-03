@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, UTC
 import asyncio
 import uuid
 import json
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import BaseModel
 import logging
 
@@ -27,7 +27,7 @@ router = APIRouter()
 
 class Message(BaseModel):
     recipientAlias: str
-    type: str
+    type: Literal["TEXT", "FILE", "SELF_SYNC"]
     encryptedMessage: str
     signature: str
 

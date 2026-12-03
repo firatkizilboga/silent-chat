@@ -20,18 +20,6 @@ export function base64ToArrayBuffer(base64) {
     return bytes.buffer;
 }
 
-export function arrayBufferToPem(buffer, type) {
-    const base64 = arrayBufferToBase64(buffer);
-    const lines = base64.match(/.{1,64}/g) || [];
-    return `-----BEGIN ${type}-----\n${lines.join('\n')}\n-----END ${type}-----`;
-}
-
-export function pemToArrayBuffer(pem) {
-    const lines = pem.split('\n').filter(line => !line.startsWith('-----'));
-    const base64 = lines.join('');
-    return base64ToArrayBuffer(base64);
-}
-
 export function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;

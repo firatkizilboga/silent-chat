@@ -1,0 +1,299 @@
+(*
+ * Formal Symbolic Security Model of libsilent v2 Hybrid Post-Quantum Protocol
+ *
+ * Models:
+ *  - Split per-identity keys (sk_pq, sk_ec, sk_sig) and self-describing public
+ *    bundles bundle(suite, pk_pq, pk_ec, pk_sig) for Suite 1 (ML-DSA-65) and
+ *    Suite 2 (SLH-DSA-SHA2-128f).
+ *  - Hybrid KEM: ML-KEM-768 (with FIPS 203 implicit rejection) + ephemeral
+ *    X25519 ECDH combined via HKDF-SHA-512 bound to ciphertexts, both bundles,
+ *    suite ID, and application context.
+ *  - AES-256-GCM AEAD with domain-separated AAD bound to magic, context,
+ *    hybrid ciphertexts, sender bundle, and recipient bundle.
+ *  - Verify-then-decrypt envelope signature with double domain separation
+ *    (inner SHA-512 domain prefix + FIPS 204/205 context string).
+ *  - Challenge-response authentication protocol (register & login) running
+ *    concurrently under the same signing keys to prove cross-protocol domain
+ *    separation.
+ *  - Bidirectional messaging, cross-suite messaging, self-sync (context 3),
+ *    interactions with dishonest/attacker-controlled peers, and individual
+ *    KEM compromise (ML-KEM secret key leak & X25519 secret key leak).
+ *)
+
+free net: channel.
+
+(* Key and bundle types *)
+type sk_pq.
+type pk_pq.
+type sk_ec.
+type pk_ec.
+type sk_sig.
+type pk_sig.
+type pub_bundle.
+
+fun pk_of_pq(sk_pq): pk_pq.
+fun pk_of_ec(sk_ec): pk_ec.
+fun pk_of_sig(sk_sig): pk_sig.
+fun bundle(bitstring, pk_pq, pk_ec, pk_sig): pub_bundle [data].
+
+(* ML-KEM-768 with FIPS 203 implicit rejection *)
+fun pq_encaps(pk_pq, bitstring): bitstring.
+fun pq_ss(pk_pq, bitstring): bitstring.
+fun pq_reject(sk_pq, bitstring): bitstring.
+fun pq_decap(sk_pq, bitstring): bitstring
+reduc forall sk: sk_pq, r: bitstring;
+    pq_decap(sk, pq_encaps(pk_of_pq(sk), r)) = pq_ss(pk_of_pq(sk), r)
+otherwise forall sk: sk_pq, ct: bitstring;
+    pq_decap(sk, ct) = pq_reject(sk, ct).
+
+(* X25519 ephemeral-static ECDH *)
+fun dh(sk_ec, pk_ec): bitstring.
+equation forall a: sk_ec, b: sk_ec;
+    dh(a, pk_of_ec(b)) = dh(b, pk_of_ec(a)).
+
+(* HKDF-SHA-512 hybrid KEM combiner *)
+fun hkdf_sha512(bitstring, bitstring, bitstring): bitstring.
+
+(* AES-256-GCM authenticated encryption with associated data *)
+fun aead_seal(bitstring, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: bitstring, iv: bitstring, aad: bitstring, m: bitstring;
+    aead_open(k, iv, aad, aead_seal(k, iv, aad, m)) = m.
+
+(* SHA-512 and FIPS 204/205 signatures with explicit context string *)
+fun sha512(bitstring): bitstring.
+fun sig_sign(sk_sig, bitstring, bitstring): bitstring.
+reduc forall sk: sk_sig, cstr: bitstring, d: bitstring;
+    sig_verify(pk_of_sig(sk), cstr, d, sig_sign(sk, cstr, d)) = true.
+
+(* Protocol constants & domain separators *)
+const suite1: bitstring.         (* 1: Hybrid + ML-DSA-65 *)
+const suite2: bitstring.         (* 2: Hybrid + SLH-DSA-SHA2-128f *)
+const magic_hdr: bitstring.      (* 'S', 'C', 2 *)
+
+const dom_salt: bitstring.       (* "SilentChat/v2/salt" *)
+const dom_kdf: bitstring.        (* "SilentChat/v2/kdf\0" *)
+const dom_aad: bitstring.        (* "SilentChat/v2/aad\0" *)
+const dom_env: bitstring.        (* "SilentChat/v2/envelope\0" *)
+const dom_env_ctx: bitstring.    (* "SilentChat/v2/envelope" *)
+const dom_auth: bitstring.       (* "SilentChat/v2/auth\0" *)
+const dom_auth_ctx: bitstring.   (* "SilentChat/v2/auth" *)
+
+const ctx_text: bitstring.       (* 1 *)
+const ctx_file: bitstring.       (* 2 *)
+const ctx_sync: bitstring.       (* 3: self-sync *)
+
+const purpose_register: bitstring. (* 1 *)
+const purpose_login: bitstring.    (* 2 *)
+
+(* Confidentiality challenge secrets *)
+free payload_ab: bitstring [private].         (* Alice (S2) -> Bob (S1) *)
+free payload_ba: bitstring [private].         (* Bob (S1) -> Alice (S2) *)
+free payload_sync: bitstring [private].       (* Alice -> Alice self-sync *)
+free payload_pq_leaked: bitstring [private].  (* Alice -> BobPQ (sk_pq leaked) *)
+free payload_ec_leaked: bitstring [private].  (* Alice -> BobEC (sk_ec leaked) *)
+
+(* Security events *)
+event sent(pub_bundle, pub_bundle, bitstring, bitstring).
+event accepted(pub_bundle, pub_bundle, bitstring, bitstring).
+event auth_signed(bitstring, bitstring, pub_bundle, bitstring).
+event auth_accepted(bitstring, bitstring, pub_bundle, bitstring).
+event auth_fresh_accepted(bitstring, bitstring, pub_bundle, bitstring).
+
+(* 1. Payload confidentiality (bidirectional & self-sync) *)
+query attacker(payload_ab).
+query attacker(payload_ba).
+query attacker(payload_sync).
+
+(* 2. Lattice-compromise confidentiality: secret even when ML-KEM sk_pq is leaked *)
+query attacker(payload_pq_leaked).
+
+(* 3. EC-compromise confidentiality: secret even when X25519 sk_ec is leaked *)
+query attacker(payload_ec_leaked).
+
+(* 4. Envelope authentication, KCI resistance, KEM-break unforgeability, and
+      rogue-bundle splicing immunity *)
+query s: pub_bundle, r: pub_bundle, ctx: bitstring, m: bitstring;
+    event(accepted(s, r, ctx, m)) ==> event(sent(s, r, ctx, m)).
+
+(* 5. Auth agreement & cross-protocol / purpose / alias / nonce domain separation *)
+query p: bitstring, al: bitstring, u: pub_bundle, n: bitstring;
+    event(auth_accepted(p, al, u, n)) ==> event(auth_signed(p, al, u, n)).
+
+(* 6. Injective (1-to-1 anti-replay) auth agreement with fresh server nonces *)
+query p: bitstring, al: bitstring, u: pub_bundle, n: bitstring;
+    inj-event(auth_fresh_accepted(p, al, u, n)) ==> inj-event(auth_signed(p, al, u, n)).
+
+(* Honest envelope sealing: matches src/silent_core.c silent_core_seal *)
+let send_envelope(sender_suite: bitstring, s_pq: sk_pq, s_ec: sk_ec, s_sig: sk_sig,
+                  recipient_pub: pub_bundle, ctx: bitstring, msg: bitstring) =
+    let sender_pub = bundle(sender_suite, pk_of_pq(s_pq), pk_of_ec(s_ec), pk_of_sig(s_sig)) in
+    let bundle(rec_suite, rec_pk_pq, rec_pk_ec, rec_pk_sig) = recipient_pub in
+    new r_pq: bitstring;
+    new eph_ec: sk_ec;
+    new iv: bitstring;
+    let ct_pq = pq_encaps(rec_pk_pq, r_pq) in
+    let ss_pq = pq_ss(rec_pk_pq, r_pq) in
+    let ct_ec = pk_of_ec(eph_ec) in
+    let ss_ec = dh(eph_ec, rec_pk_ec) in
+    let info = (dom_kdf, sender_suite, ctx, ct_pq, ct_ec, recipient_pub, sender_pub) in
+    let aead_key = hkdf_sha512(dom_salt, (ss_pq, ss_ec), info) in
+    let magic = (magic_hdr, sender_suite) in
+    let aad = (dom_aad, magic, ctx, ct_pq, ct_ec, sender_pub, recipient_pub) in
+    let ct = aead_seal(aead_key, iv, aad, msg) in
+    let body = (magic, ct_pq, ct_ec, iv, ct) in
+    let digest = sha512((dom_env, sender_suite, ctx, sender_pub, recipient_pub, body)) in
+    let sig = sig_sign(s_sig, dom_env_ctx, digest) in
+    event sent(sender_pub, recipient_pub, ctx, msg);
+    out(net, (sig, body)).
+
+(* Honest envelope opening (from an honest expected sender): matches silent_core_open *)
+let recv_envelope(rec_suite: bitstring, r_pq: sk_pq, r_ec: sk_ec, r_sig: sk_sig,
+                  expected_sender: pub_bundle) =
+    let recipient_pub = bundle(rec_suite, pk_of_pq(r_pq), pk_of_ec(r_ec), pk_of_sig(r_sig)) in
+    let bundle(sender_suite, s_pk_pq, s_pk_ec, s_pk_sig) = expected_sender in
+    in(net, (ctx: bitstring, sig: bitstring, body: bitstring));
+    let (magic: bitstring, ct_pq: bitstring, ct_ec: pk_ec, iv: bitstring, ct: bitstring) = body in
+    (* Verify magic & signature BEFORE decapsulation *)
+    if magic = (magic_hdr, sender_suite) then
+    let digest = sha512((dom_env, sender_suite, ctx, expected_sender, recipient_pub, body)) in
+    if sig_verify(s_pk_sig, dom_env_ctx, digest, sig) = true then
+    let ss_pq = pq_decap(r_pq, ct_pq) in
+    let ss_ec = dh(r_ec, ct_ec) in
+    let info = (dom_kdf, sender_suite, ctx, ct_pq, ct_ec, recipient_pub, expected_sender) in
+    let aead_key = hkdf_sha512(dom_salt, (ss_pq, ss_ec), info) in
+    let aad = (dom_aad, magic, ctx, ct_pq, ct_ec, expected_sender, recipient_pub) in
+    let msg = aead_open(aead_key, iv, aad, ct) in
+    event accepted(expected_sender, recipient_pub, ctx, msg).
+
+(* Honest receiver interacting with an arbitrary (possibly dishonest or
+   rogue-spliced) peer bundle. If the peer bundle claims an honest signing key
+   (e.g., an attacker attempts a rogue-bundle splice bundle(suite, bad_pq, bad_ec, honest_sig)),
+   accepted(...) is emitted so Query 4 proves the entire bundle had to be authentic! *)
+let recv_from_any_peer(rec_suite: bitstring, r_pq: sk_pq, r_ec: sk_ec, r_sig: sk_sig,
+                       honest_sig1: pk_sig, honest_sig2: pk_sig, honest_sig3: pk_sig) =
+    let recipient_pub = bundle(rec_suite, pk_of_pq(r_pq), pk_of_ec(r_ec), pk_of_sig(r_sig)) in
+    in(net, (peer_pub: pub_bundle, ctx: bitstring, sig: bitstring, body: bitstring));
+    let bundle(sender_suite, s_pk_pq, s_pk_ec, s_pk_sig) = peer_pub in
+    let (magic: bitstring, ct_pq: bitstring, ct_ec: pk_ec, iv: bitstring, ct: bitstring) = body in
+    if magic = (magic_hdr, sender_suite) then
+    let digest = sha512((dom_env, sender_suite, ctx, peer_pub, recipient_pub, body)) in
+    if sig_verify(s_pk_sig, dom_env_ctx, digest, sig) = true then
+    let ss_pq = pq_decap(r_pq, ct_pq) in
+    let ss_ec = dh(r_ec, ct_ec) in
+    let info = (dom_kdf, sender_suite, ctx, ct_pq, ct_ec, recipient_pub, peer_pub) in
+    let aead_key = hkdf_sha512(dom_salt, (ss_pq, ss_ec), info) in
+    let aad = (dom_aad, magic, ctx, ct_pq, ct_ec, peer_pub, recipient_pub) in
+    let msg = aead_open(aead_key, iv, aad, ct) in
+    if (s_pk_sig = honest_sig1) || (s_pk_sig = honest_sig2) || (s_pk_sig = honest_sig3) then
+    event accepted(peer_pub, recipient_pub, ctx, msg).
+
+(* Auth signing: matches silent_core_auth_sign *)
+let auth_sign_proc(suite: bitstring, s_pq: sk_pq, s_ec: sk_ec, s_sig: sk_sig,
+                   purpose: bitstring) =
+    let pub = bundle(suite, pk_of_pq(s_pq), pk_of_ec(s_ec), pk_of_sig(s_sig)) in
+    in(net, (alias: bitstring, nonce: bitstring));
+    let digest = sha512((dom_auth, suite, purpose, alias, pub, nonce)) in
+    let sig = sig_sign(s_sig, dom_auth_ctx, digest) in
+    event auth_signed(purpose, alias, pub, nonce);
+    out(net, sig).
+
+(* Auth verification by server for honest user bundle: matches silent_core_auth_verify *)
+let auth_verify_proc(expected_pub: pub_bundle) =
+    let bundle(suite, pk_pq_u, pk_ec_u, pk_sig_u) = expected_pub in
+    in(net, (purpose: bitstring, alias: bitstring, nonce: bitstring, sig: bitstring));
+    if (purpose = purpose_register) || (purpose = purpose_login) then
+    let digest = sha512((dom_auth, suite, purpose, alias, expected_pub, nonce)) in
+    if sig_verify(pk_sig_u, dom_auth_ctx, digest, sig) = true then
+    event auth_accepted(purpose, alias, expected_pub, nonce).
+
+(* Server challenge-response with fresh single-use server nonce (proves anti-replay) *)
+let auth_fresh_verify_proc(expected_pub: pub_bundle) =
+    let bundle(suite, pk_pq_u, pk_ec_u, pk_sig_u) = expected_pub in
+    new srv_nonce: bitstring;
+    out(net, srv_nonce);
+    in(net, (purpose: bitstring, alias: bitstring, sig: bitstring));
+    if (purpose = purpose_register) || (purpose = purpose_login) then
+    let digest = sha512((dom_auth, suite, purpose, alias, expected_pub, srv_nonce)) in
+    if sig_verify(pk_sig_u, dom_auth_ctx, digest, sig) = true then
+    event auth_fresh_accepted(purpose, alias, expected_pub, srv_nonce).
+
+process
+    (* Honest identities across both Suite 1 (ML-DSA) and Suite 2 (SLH-DSA) *)
+    new a_pq: sk_pq; new a_ec: sk_ec; new a_sig: sk_sig;
+    new b_pq: sk_pq; new b_ec: sk_ec; new b_sig: sk_sig;
+
+    (* Partially compromised recipients to prove hybrid KEM resilience *)
+    new bpq_pq: sk_pq; new bpq_ec: sk_ec; new bpq_sig: sk_sig;
+    new bec_pq: sk_pq; new bec_ec: sk_ec; new bec_sig: sk_sig;
+
+    (* Identity whose BOTH ML-KEM and X25519 secret keys are compromised
+       (models simultaneous quantum EC + lattice KEM break; only hash-based
+       SLH-DSA sk_sig remains secret -> proves unforgeability & KCI resistance!) *)
+    new akem_pq: sk_pq; new akem_ec: sk_ec; new akem_sig: sk_sig;
+
+    let alice_pub = bundle(suite2, pk_of_pq(a_pq), pk_of_ec(a_ec), pk_of_sig(a_sig)) in
+    let bob_pub   = bundle(suite1, pk_of_pq(b_pq), pk_of_ec(b_ec), pk_of_sig(b_sig)) in
+    let bob_pq_pub = bundle(suite1, pk_of_pq(bpq_pq), pk_of_ec(bpq_ec), pk_of_sig(bpq_sig)) in
+    let bob_ec_pub = bundle(suite2, pk_of_pq(bec_pq), pk_of_ec(bec_ec), pk_of_sig(bec_sig)) in
+    let akem_pub  = bundle(suite2, pk_of_pq(akem_pq), pk_of_ec(akem_ec), pk_of_sig(akem_sig)) in
+
+    (* Publish all public bundles *)
+    out(net, (alice_pub, bob_pub, bob_pq_pub, bob_ec_pub, akem_pub));
+
+    (* Leak individual KEM secret keys AND akem's BOTH KEM secret keys to the active attacker *)
+    out(net, bpq_pq);   (* BobPQ's ML-KEM-768 secret key is compromised *)
+    out(net, bec_ec);   (* BobEC's X25519 secret key is compromised *)
+    out(net, (akem_pq, akem_ec)); (* BOTH KEM keys compromised; only SLH-DSA sk_sig intact! *)
+
+    (
+        (* Confidentiality challenge sends *)
+        (!send_envelope(suite2, a_pq, a_ec, a_sig, bob_pub, ctx_text, payload_ab)) |
+        (!send_envelope(suite1, b_pq, b_ec, b_sig, alice_pub, ctx_text, payload_ba)) |
+        (!send_envelope(suite2, a_pq, a_ec, a_sig, alice_pub, ctx_sync, payload_sync)) |
+        (!send_envelope(suite2, a_pq, a_ec, a_sig, bob_pq_pub, ctx_text, payload_pq_leaked)) |
+        (!send_envelope(suite2, a_pq, a_ec, a_sig, bob_ec_pub, ctx_text, payload_ec_leaked)) |
+
+        (* Attacker-controlled peer & message/context sends (models dishonest peers,
+           cross-suite, bidirectional, self-sync, and KEM-compromised sender) *)
+        (!in(net, (peer: pub_bundle, ctx: bitstring, m: bitstring));
+          send_envelope(suite2, a_pq, a_ec, a_sig, peer, ctx, m)) |
+        (!in(net, (peer: pub_bundle, ctx: bitstring, m: bitstring));
+          send_envelope(suite1, b_pq, b_ec, b_sig, peer, ctx, m)) |
+        (!in(net, (peer: pub_bundle, ctx: bitstring, m: bitstring));
+          send_envelope(suite2, akem_pq, akem_ec, akem_sig, peer, ctx, m)) |
+
+        (* Honest receivers accepting envelopes from honest peers (incl. self-sync,
+           KEM-broken sender, and KCI receiver whose BOTH KEM keys were leaked!) *)
+        (!recv_envelope(suite1, b_pq, b_ec, b_sig, alice_pub)) |
+        (!recv_envelope(suite2, a_pq, a_ec, a_sig, bob_pub)) |
+        (!recv_envelope(suite2, a_pq, a_ec, a_sig, alice_pub)) |
+        (!recv_envelope(suite1, b_pq, b_ec, b_sig, bob_pub)) |
+        (!recv_envelope(suite1, bpq_pq, bpq_ec, bpq_sig, alice_pub)) |
+        (!recv_envelope(suite2, bec_pq, bec_ec, bec_sig, alice_pub)) |
+        (!recv_envelope(suite1, b_pq, b_ec, b_sig, akem_pub)) |
+        (!recv_envelope(suite2, akem_pq, akem_ec, akem_sig, alice_pub)) |
+
+        (* Honest receivers also process arbitrary/rogue-spliced peer bundles *)
+        (!recv_from_any_peer(suite2, a_pq, a_ec, a_sig,
+                             pk_of_sig(a_sig), pk_of_sig(b_sig), pk_of_sig(akem_sig))) |
+        (!recv_from_any_peer(suite1, b_pq, b_ec, b_sig,
+                             pk_of_sig(a_sig), pk_of_sig(b_sig), pk_of_sig(akem_sig))) |
+        (!recv_from_any_peer(suite1, bpq_pq, bpq_ec, bpq_sig,
+                             pk_of_sig(a_sig), pk_of_sig(b_sig), pk_of_sig(akem_sig))) |
+        (!recv_from_any_peer(suite2, bec_pq, bec_ec, bec_sig,
+                             pk_of_sig(a_sig), pk_of_sig(b_sig), pk_of_sig(akem_sig))) |
+
+        (* Concurrent auth protocol (register + login) sharing the same signing keys *)
+        (!auth_sign_proc(suite2, a_pq, a_ec, a_sig, purpose_register)) |
+        (!auth_sign_proc(suite2, a_pq, a_ec, a_sig, purpose_login)) |
+        (!auth_sign_proc(suite1, b_pq, b_ec, b_sig, purpose_register)) |
+        (!auth_sign_proc(suite1, b_pq, b_ec, b_sig, purpose_login)) |
+        (!auth_sign_proc(suite2, akem_pq, akem_ec, akem_sig, purpose_register)) |
+        (!auth_sign_proc(suite2, akem_pq, akem_ec, akem_sig, purpose_login)) |
+        (!auth_verify_proc(alice_pub)) |
+        (!auth_verify_proc(bob_pub)) |
+        (!auth_verify_proc(akem_pub)) |
+        (!auth_fresh_verify_proc(alice_pub)) |
+        (!auth_fresh_verify_proc(bob_pub)) |
+        (!auth_fresh_verify_proc(akem_pub))
+    )

@@ -2,25 +2,26 @@ import pytest
 from fastapi.testclient import TestClient
 import json
 import asyncio
+from app.services.silent_lib import SILENT_AUTH_REGISTER
 from tests.test_websockets import get_jwt_for_user, registered_alice, registered_bob
-from tests.test_auth import unique_alias, generate_rsa_keys, serialize_public_key, sign_message
+from tests.test_auth import unique_alias, generate_v2_keys, serialize_public_key, sign_auth_challenge
 import base64
 
 @pytest.fixture(scope="function")
 def registered_user_factory(client: TestClient):
     def _create(name_prefix):
-        private_key, public_key = generate_rsa_keys()
+        secret_key, public_key = generate_v2_keys()
         alias = unique_alias(name_prefix)
         resp = client.post("/auth/register-challenge", json={"alias": alias})
         nonce = resp.json()['nonce'].encode('utf-8')
-        sig = sign_message(private_key, nonce)
+        sig = sign_auth_challenge(secret_key, SILENT_AUTH_REGISTER, alias, nonce)
         client.post("/auth/register-complete", json={
             "alias": alias,
             "nonce": nonce.decode('utf-8'),
             "publicKey": serialize_public_key(public_key),
             "signedNonce": base64.b64encode(sig).decode('utf-8')
         })
-        return {"private_key": private_key, "public_key": public_key, "alias": alias}
+        return {"secret_key": secret_key, "public_key": public_key, "alias": alias}
     return _create
 
 def test_subscribe_immediate_status(client: TestClient, registered_alice, registered_bob):
