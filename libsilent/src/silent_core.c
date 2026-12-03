@@ -33,15 +33,6 @@ SILENT_API silent_status silent_get_suite_info(uint8_t suite,
     if (out == NULL) {
         return SILENT_ERR_BAD_ARG;
     }
-    if (suite == (uint8_t)SILENT_SUITE_HYBRID_MLDSA) {
-        out->suite      = (uint8_t)SILENT_SUITE_HYBRID_MLDSA;
-        out->secret_len = SILENT_SUITE1_SECRET;
-        out->public_len = SILENT_SUITE1_PUBLIC;
-        out->kem_ct_len = SILENT_KEM_CT_LEN;
-        out->sig_len    = SILENT_SUITE1_SIGNATURE;
-        out->overhead   = SILENT_SUITE1_OVERHEAD;
-        return SILENT_OK;
-    }
     if (suite == (uint8_t)SILENT_SUITE_HYBRID_SLHDSA) {
         out->suite      = (uint8_t)SILENT_SUITE_HYBRID_SLHDSA;
         out->secret_len = SILENT_SUITE2_SECRET;

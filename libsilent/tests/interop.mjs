@@ -8,7 +8,7 @@ const m = await load();
 
 const SILENT_OK = 0;
 const SILENT_MAX_SECRET = 145;
-const SILENT_MAX_PUBLIC = 3169;
+const SILENT_MAX_PUBLIC = 1249;
 const SILENT_MAX_SIGNATURE = 17088;
 
 const allocBytes = (bytes) => {

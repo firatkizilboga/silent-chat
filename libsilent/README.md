@@ -4,22 +4,18 @@ A transport-independent, crypto-agile post-quantum cryptography library implemen
 
 An application creates an opaque `silent_identity*` handle from a self-describing secret seed, passes a validated recipient public key bundle, an application-defined message context, and arbitrary plaintext bytes. `libsilent` returns an authenticated, encrypted envelope suitable for an HTTPS relay. The recipient verifies and decrypts it locally using the expected sender's public key bundle and message context.
 
-## Cryptographic Suites (v2)
+## Cryptographic Suite (v2)
 
-Every secret and public bundle begins with a 1-byte `suite_id`, making keys self-describing. Both suites share the same hybrid KEM (`ML-KEM-768 + X25519`), enabling cross-suite envelopes between Suite 1 and Suite 2 peers.
+Every secret and public bundle begins with a 1-byte `suite_id` (`0x02`) for future crypto-agility. SilentChat ships a single active post-quantum suite combining hybrid KEM confidentiality (`ML-KEM-768 + X25519`) with hash-based signatures (`SLH-DSA-SHA2-128f`, zero lattice/RSA/EC assumptions):
 
 | Suite | Constant | Hybrid KEM | Signature | Secret | Public | KEM CT | Sig | Overhead |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **1** | `SILENT_SUITE_HYBRID_MLDSA` | ML-KEM-768 + X25519 | ML-DSA-65 (FIPS 204) | 129 B | 3,169 B | 1,120 B | 3,309 B | 4,461 B |
 | **2** *(default)* | `SILENT_SUITE_HYBRID_SLHDSA` | ML-KEM-768 + X25519 | SLH-DSA-SHA2-128f (FIPS 205) | 145 B | 1,249 B | 1,120 B | 17,088 B | 18,240 B |
 
-- **Suite 1 layout**:
-  - `secret = [0x01 | mlkem768_seed(64) | x25519_priv(32) | mldsa65_seed(32)]`
-  - `public = [0x01 | mlkem768_pk(1184) | x25519_pk(32)   | mldsa65_pk(1952)]`
 - **Suite 2 layout (`SILENT_SUITE_DEFAULT = 2`)**:
   - `secret = [0x02 | mlkem768_seed(64) | x25519_priv(32) | slhdsa_seed(48)]`
   - `public = [0x02 | mlkem768_pk(1184) | x25519_pk(32)   | slhdsa_pk(32)]`
-- **Upper bounds**: `SILENT_MAX_SECRET = 145`, `SILENT_MAX_PUBLIC = 3169`, `SILENT_MAX_SIGNATURE = 17088`, `SILENT_MAX_OVERHEAD = 18240`, `SILENT_MAX_PLAINTEXT = 64 MiB`.
+- **Upper bounds**: `SILENT_MAX_SECRET = 145`, `SILENT_MAX_PUBLIC = 1249`, `SILENT_MAX_SIGNATURE = 17088`, `SILENT_MAX_OVERHEAD = 18240`, `SILENT_MAX_PLAINTEXT = 64 MiB`.
 
 SilentChat encodes public and secret bundles as `sc2:` followed by standard Base64.
 
@@ -96,7 +92,7 @@ Safety guarantees of the C ABI:
    - SilentChat Base64-encodes `signature` and `body` into the `signature` and `encryptedMessage` fields. Context `1` = `TEXT`, `2` = `FILE`, `3` = `SELF_SYNC`.
 5. **Envelope Signature Transcript (Verify-then-Decrypt)**:
    - `digest = SHA-512("SilentChat/v2/envelope\0" || sender_suite(1) || context(1) || sender_pub || recipient_pub || body)`
-   - Signed and verified using pure `ML-DSA-65` (Suite 1) or `SLH-DSA-SHA2-128f` (Suite 2) with FIPS 204/205 native context string `OSSL_SIGNATURE_PARAM_CONTEXT_STRING = "SilentChat/v2/envelope"`.
+   - Signed and verified using `SLH-DSA-SHA2-128f` (Suite 2) with FIPS 205 native context string `OSSL_SIGNATURE_PARAM_CONTEXT_STRING = "SilentChat/v2/envelope"`.
    - Recipients verify `magic` and the signature before decapsulating or decrypting.
 6. **Authentication Challenge Transcript (`silent_auth_sign` / `silent_auth_verify`)**:
    - `purpose`: `SILENT_AUTH_REGISTER = 1` or `SILENT_AUTH_LOGIN = 2` (other values rejected).
@@ -117,7 +113,7 @@ OPENSSL_SOURCE=/path/to/openssl libsilent/build-wasm.sh
 Formal verification and interoperability checks:
 - **CBMC** verifies memory safety, overflow freedom, overlap rejection, bounds, and failure cleansing on the pure C99 core (`src/silent_core.c`).
 - **ProVerif** (`libsilent/verification/check.sh`, or `cmake --build libsilent/build --target verify-protocol`) checks confidentiality and sender/recipient/context agreement on an attacker-controlled network.
-- **Native <-> WebAssembly interop** (`libsilent/tests/interop.py`) tests Suite 1, Suite 2, cross-suite envelopes, tampering, truncation, and auth verification across native `libsilent.so` and `silent.mjs`.
+- **Native <-> WebAssembly interop** (`libsilent/tests/interop.py`) tests Suite 2 envelopes, tampering, truncation, and auth verification across native `libsilent.so` and `silent.mjs`.
 
 ## Security Limitations & Rollout
 

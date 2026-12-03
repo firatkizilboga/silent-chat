@@ -304,16 +304,14 @@ int main(int argc, char **argv) {
 
     std::vector<uint8_t> emptyPayload;
 
-    std::printf("Running Native <-> WASM bidirectional interop tests...\n");
-    for (uint8_t ns : {uint8_t(SILENT_SUITE_HYBRID_MLDSA), uint8_t(SILENT_SUITE_HYBRID_SLHDSA)}) {
-        for (uint8_t ws : {uint8_t(SILENT_SUITE_HYBRID_MLDSA), uint8_t(SILENT_SUITE_HYBRID_SLHDSA)}) {
-            std::printf("  Native Suite %u <-> WASM Suite %u (binary + 0-byte + auth)...\n",
-                        unsigned(ns), unsigned(ws));
-            testSuitePair(scriptPath, wasmUrl, ns, ws, binaryPayload);
-            testSuitePair(scriptPath, wasmUrl, ns, ws, emptyPayload);
-        }
-    }
+    std::printf("Running Native <-> WASM bidirectional interop tests (Suite 2)...\n");
+    const uint8_t ns = static_cast<uint8_t>(SILENT_SUITE_HYBRID_SLHDSA);
+    const uint8_t ws = static_cast<uint8_t>(SILENT_SUITE_HYBRID_SLHDSA);
+    std::printf("  Native Suite %u <-> WASM Suite %u (binary + 0-byte + auth)...\n",
+                unsigned(ns), unsigned(ws));
+    testSuitePair(scriptPath, wasmUrl, ns, ws, binaryPayload);
+    testSuitePair(scriptPath, wasmUrl, ns, ws, emptyPayload);
 
-    std::printf("ALL Native <-> WASM interoperability checks PASSED (S1<->S1, S1<->S2, S2<->S1, S2<->S2, 0B, auth).\n");
+    std::printf("ALL Native <-> WASM interoperability checks PASSED (Suite 2, 0B, auth).\n");
     return 0;
 }

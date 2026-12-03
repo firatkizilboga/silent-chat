@@ -26,8 +26,6 @@ using CipherCtx = Handle<EVP_CIPHER_CTX, EVP_CIPHER_CTX_free>;
 using Kdf      = Handle<EVP_KDF, EVP_KDF_free>;
 using KdfCtx   = Handle<EVP_KDF_CTX, EVP_KDF_CTX_free>;
 
-constexpr size_t kMlDsaSeedLen   = 32u;
-constexpr size_t kMlDsaPubLen    = 1952u;
 constexpr size_t kSlhDsaSeedLen  = 48u;
 constexpr size_t kSlhDsaPubLen   = 32u;
 constexpr size_t kKemPubOffset   = 1u;
@@ -141,11 +139,6 @@ Key importX25519Public(const uint8_t *pub) noexcept {
     return peer;
 }
 
-Key importMlDsaPrivate(const uint8_t *seed) noexcept {
-    return importFromData("ML-DSA-65", EVP_PKEY_KEYPAIR,
-                          OSSL_PKEY_PARAM_ML_DSA_SEED, seed, kMlDsaSeedLen);
-}
-
 Key importSlhDsaPrivate(const uint8_t *seed) noexcept {
     OSSL_PARAM params[] = {
         OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_SLH_DSA_SEED,
@@ -165,22 +158,12 @@ Key importSlhDsaPrivate(const uint8_t *seed) noexcept {
 }
 
 Key importSigPublic(uint8_t suite, const uint8_t *pub, size_t pub_len) noexcept {
-    const char *alg = nullptr;
-    size_t expected_len = 0u;
-    if (suite == static_cast<uint8_t>(SILENT_SUITE_HYBRID_MLDSA)) {
-        alg = "ML-DSA-65";
-        expected_len = kMlDsaPubLen;
-    } else if (suite == static_cast<uint8_t>(SILENT_SUITE_HYBRID_SLHDSA)) {
-        alg = "SLH-DSA-SHA2-128f";
-        expected_len = kSlhDsaPubLen;
-    } else {
+    if (suite != static_cast<uint8_t>(SILENT_SUITE_HYBRID_SLHDSA) ||
+        pub_len != kSlhDsaPubLen) {
         return Key(nullptr, EVP_PKEY_free);
     }
-    if (pub_len != expected_len) {
-        return Key(nullptr, EVP_PKEY_free);
-    }
-    Key key = importFromData(alg, EVP_PKEY_PUBLIC_KEY,
-                             OSSL_PKEY_PARAM_PUB_KEY, pub, expected_len);
+    Key key = importFromData("SLH-DSA-SHA2-128f", EVP_PKEY_PUBLIC_KEY,
+                             OSSL_PKEY_PARAM_PUB_KEY, pub, kSlhDsaPubLen);
     if (!publicCheck(key.get())) {
         return Key(nullptr, EVP_PKEY_free);
     }
@@ -727,25 +710,16 @@ SILENT_API silent_status silent_identity_create(const uint8_t *secret,
         return SILENT_ERR_BAD_KEY;
     }
 
-    /* 3. Suite-specific signature keypair */
-    if (info.suite == static_cast<uint8_t>(SILENT_SUITE_HYBRID_MLDSA)) {
-        id->sig_key = importMlDsaPrivate(secret + kSigSeedOffset);
-        if (!id->sig_key ||
-            !exportOctetPub(id->sig_key.get(),
-                            id->pub_bundle.data() + kSigPubOffset,
-                            kMlDsaPubLen)) {
-            return SILENT_ERR_BAD_KEY;
-        }
-    } else if (info.suite == static_cast<uint8_t>(SILENT_SUITE_HYBRID_SLHDSA)) {
-        id->sig_key = importSlhDsaPrivate(secret + kSigSeedOffset);
-        if (!id->sig_key ||
-            !exportOctetPub(id->sig_key.get(),
-                            id->pub_bundle.data() + kSigPubOffset,
-                            kSlhDsaPubLen)) {
-            return SILENT_ERR_BAD_KEY;
-        }
-    } else {
+    /* 3. Suite 2 signature keypair (SLH-DSA-SHA2-128f) */
+    if (info.suite != static_cast<uint8_t>(SILENT_SUITE_HYBRID_SLHDSA)) {
         return SILENT_ERR_BAD_SUITE;
+    }
+    id->sig_key = importSlhDsaPrivate(secret + kSigSeedOffset);
+    if (!id->sig_key ||
+        !exportOctetPub(id->sig_key.get(),
+                        id->pub_bundle.data() + kSigPubOffset,
+                        kSlhDsaPubLen)) {
+        return SILENT_ERR_BAD_KEY;
     }
 
     *out = id.release();

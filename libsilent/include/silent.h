@@ -37,22 +37,13 @@ extern "C" {
 #define SILENT_SS_LEN           64u    /* ML-KEM-768 (32) + X25519 (32) */
 #define SILENT_AEAD_KEY_LEN     32u
 
-/* Suite 1 (SILENT_SUITE_HYBRID_MLDSA):
- *   KEM: ML-KEM-768 + X25519
- *   Sig: ML-DSA-65 (32B seed, 1952B pub, 3309B sig)
- *   secret = [suite(1) | mlkem_seed(64) | x25519_priv(32) | mldsa_seed(32)]
- *   public = [suite(1) | mlkem_pk(1184) | x25519_pk(32)   | mldsa_pk(1952)]
- */
-#define SILENT_SUITE1_SECRET    129u
-#define SILENT_SUITE1_PUBLIC    3169u
-#define SILENT_SUITE1_SIGNATURE 3309u
-#define SILENT_SUITE1_OVERHEAD  4461u  /* 3309 + 4 + 1120 + 12 + 16 */
-
-/* Suite 2 (SILENT_SUITE_HYBRID_SLHDSA, default):
+/* Suite 2 (SILENT_SUITE_HYBRID_SLHDSA, default & only active suite):
  *   KEM: ML-KEM-768 + X25519
  *   Sig: SLH-DSA-SHA2-128f (48B seed, 32B pub, 17088B sig)
  *   secret = [suite(1) | mlkem_seed(64) | x25519_priv(32) | slhdsa_seed(48)]
  *   public = [suite(1) | mlkem_pk(1184) | x25519_pk(32)   | slhdsa_pk(32)]
+ *
+ * Byte 0 carries the 1-byte suite_id (0x02) for future crypto-agility.
  */
 #define SILENT_SUITE2_SECRET    145u
 #define SILENT_SUITE2_PUBLIC    1249u
@@ -61,7 +52,7 @@ extern "C" {
 
 /* Upper bounds across all supported suites */
 #define SILENT_MAX_SECRET       145u
-#define SILENT_MAX_PUBLIC       3169u
+#define SILENT_MAX_PUBLIC       1249u
 #define SILENT_MAX_SIGNATURE    17088u
 #define SILENT_MAX_OVERHEAD     18240u
 
@@ -84,7 +75,6 @@ typedef enum silent_status {
 } silent_status;
 
 typedef enum silent_suite {
-    SILENT_SUITE_HYBRID_MLDSA  = 1,
     SILENT_SUITE_HYBRID_SLHDSA = 2,
     SILENT_SUITE_DEFAULT       = 2
 } silent_suite;

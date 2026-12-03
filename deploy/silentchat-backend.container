@@ -1,0 +1,21 @@
+[Unit]
+Description=silent-chat backend
+After=network-online.target
+
+[Container]
+Image=localhost/silentchat-backend:latest
+ContainerName=silentchat-backend
+PublishPort=127.0.0.1:8000:8000
+Volume=%h/apps/silentchat/data:/data:Z
+EnvironmentFile=%h/apps/silentchat/backend.env
+Memory=512m
+PidsLimit=256
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

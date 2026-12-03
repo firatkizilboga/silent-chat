@@ -352,7 +352,7 @@ static void verify_seal_symbolic(void) {
     __CPROVER_assume(overlap_mode >= 0 && overlap_mode <= 3);
     if (overlap_mode == 1 && !huge_msg && msg_len > 0u && msg_ptr != NULL) {
         size_t off = nondet_size_t();
-        __CPROVER_assume(off <= SILENT_SUITE1_OVERHEAD);
+        __CPROVER_assume(off <= SILENT_SUITE2_OVERHEAD);
         msg_ptr = out_buf + off;
         out_ptr = out_buf;
         msg_snap = out_buf[off];

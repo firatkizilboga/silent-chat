@@ -3,8 +3,7 @@
  *
  * Models:
  *  - Split per-identity keys (sk_pq, sk_ec, sk_sig) and self-describing public
- *    bundles bundle(suite, pk_pq, pk_ec, pk_sig) for Suite 1 (ML-DSA-65) and
- *    Suite 2 (SLH-DSA-SHA2-128f).
+ *    bundles bundle(suite, pk_pq, pk_ec, pk_sig) for Suite 2 (SLH-DSA-SHA2-128f).
  *  - Hybrid KEM: ML-KEM-768 (with FIPS 203 implicit rejection) + ephemeral
  *    X25519 ECDH combined via HKDF-SHA-512 bound to ciphertexts, both bundles,
  *    suite ID, and application context.
@@ -66,8 +65,7 @@ reduc forall sk: sk_sig, cstr: bitstring, d: bitstring;
     sig_verify(pk_of_sig(sk), cstr, d, sig_sign(sk, cstr, d)) = true.
 
 (* Protocol constants & domain separators *)
-const suite1: bitstring.         (* 1: Hybrid + ML-DSA-65 *)
-const suite2: bitstring.         (* 2: Hybrid + SLH-DSA-SHA2-128f *)
+const suite2: bitstring.         (* 2: Hybrid ML-KEM-768 + X25519 + SLH-DSA-SHA2-128f *)
 const magic_hdr: bitstring.      (* 'S', 'C', 2 *)
 
 const dom_salt: bitstring.       (* "SilentChat/v2/salt" *)
@@ -86,8 +84,8 @@ const purpose_register: bitstring. (* 1 *)
 const purpose_login: bitstring.    (* 2 *)
 
 (* Confidentiality challenge secrets *)
-free payload_ab: bitstring [private].         (* Alice (S2) -> Bob (S1) *)
-free payload_ba: bitstring [private].         (* Bob (S1) -> Alice (S2) *)
+free payload_ab: bitstring [private].         (* Alice -> Bob *)
+free payload_ba: bitstring [private].         (* Bob -> Alice *)
 free payload_sync: bitstring [private].       (* Alice -> Alice self-sync *)
 free payload_pq_leaked: bitstring [private].  (* Alice -> BobPQ (sk_pq leaked) *)
 free payload_ec_leaked: bitstring [private].  (* Alice -> BobEC (sk_ec leaked) *)
@@ -218,7 +216,7 @@ let auth_fresh_verify_proc(expected_pub: pub_bundle) =
     event auth_fresh_accepted(purpose, alias, expected_pub, srv_nonce).
 
 process
-    (* Honest identities across both Suite 1 (ML-DSA) and Suite 2 (SLH-DSA) *)
+    (* Honest Suite 2 identities (ML-KEM-768 + X25519 + SLH-DSA-SHA2-128f) *)
     new a_pq: sk_pq; new a_ec: sk_ec; new a_sig: sk_sig;
     new b_pq: sk_pq; new b_ec: sk_ec; new b_sig: sk_sig;
 
@@ -232,8 +230,8 @@ process
     new akem_pq: sk_pq; new akem_ec: sk_ec; new akem_sig: sk_sig;
 
     let alice_pub = bundle(suite2, pk_of_pq(a_pq), pk_of_ec(a_ec), pk_of_sig(a_sig)) in
-    let bob_pub   = bundle(suite1, pk_of_pq(b_pq), pk_of_ec(b_ec), pk_of_sig(b_sig)) in
-    let bob_pq_pub = bundle(suite1, pk_of_pq(bpq_pq), pk_of_ec(bpq_ec), pk_of_sig(bpq_sig)) in
+    let bob_pub   = bundle(suite2, pk_of_pq(b_pq), pk_of_ec(b_ec), pk_of_sig(b_sig)) in
+    let bob_pq_pub = bundle(suite2, pk_of_pq(bpq_pq), pk_of_ec(bpq_ec), pk_of_sig(bpq_sig)) in
     let bob_ec_pub = bundle(suite2, pk_of_pq(bec_pq), pk_of_ec(bec_ec), pk_of_sig(bec_sig)) in
     let akem_pub  = bundle(suite2, pk_of_pq(akem_pq), pk_of_ec(akem_ec), pk_of_sig(akem_sig)) in
 
@@ -248,37 +246,37 @@ process
     (
         (* Confidentiality challenge sends *)
         (!send_envelope(suite2, a_pq, a_ec, a_sig, bob_pub, ctx_text, payload_ab)) |
-        (!send_envelope(suite1, b_pq, b_ec, b_sig, alice_pub, ctx_text, payload_ba)) |
+        (!send_envelope(suite2, b_pq, b_ec, b_sig, alice_pub, ctx_text, payload_ba)) |
         (!send_envelope(suite2, a_pq, a_ec, a_sig, alice_pub, ctx_sync, payload_sync)) |
         (!send_envelope(suite2, a_pq, a_ec, a_sig, bob_pq_pub, ctx_text, payload_pq_leaked)) |
         (!send_envelope(suite2, a_pq, a_ec, a_sig, bob_ec_pub, ctx_text, payload_ec_leaked)) |
 
         (* Attacker-controlled peer & message/context sends (models dishonest peers,
-           cross-suite, bidirectional, self-sync, and KEM-compromised sender) *)
+           bidirectional, self-sync, and KEM-compromised sender) *)
         (!in(net, (peer: pub_bundle, ctx: bitstring, m: bitstring));
           send_envelope(suite2, a_pq, a_ec, a_sig, peer, ctx, m)) |
         (!in(net, (peer: pub_bundle, ctx: bitstring, m: bitstring));
-          send_envelope(suite1, b_pq, b_ec, b_sig, peer, ctx, m)) |
+          send_envelope(suite2, b_pq, b_ec, b_sig, peer, ctx, m)) |
         (!in(net, (peer: pub_bundle, ctx: bitstring, m: bitstring));
           send_envelope(suite2, akem_pq, akem_ec, akem_sig, peer, ctx, m)) |
 
         (* Honest receivers accepting envelopes from honest peers (incl. self-sync,
            KEM-broken sender, and KCI receiver whose BOTH KEM keys were leaked!) *)
-        (!recv_envelope(suite1, b_pq, b_ec, b_sig, alice_pub)) |
+        (!recv_envelope(suite2, b_pq, b_ec, b_sig, alice_pub)) |
         (!recv_envelope(suite2, a_pq, a_ec, a_sig, bob_pub)) |
         (!recv_envelope(suite2, a_pq, a_ec, a_sig, alice_pub)) |
-        (!recv_envelope(suite1, b_pq, b_ec, b_sig, bob_pub)) |
-        (!recv_envelope(suite1, bpq_pq, bpq_ec, bpq_sig, alice_pub)) |
+        (!recv_envelope(suite2, b_pq, b_ec, b_sig, bob_pub)) |
+        (!recv_envelope(suite2, bpq_pq, bpq_ec, bpq_sig, alice_pub)) |
         (!recv_envelope(suite2, bec_pq, bec_ec, bec_sig, alice_pub)) |
-        (!recv_envelope(suite1, b_pq, b_ec, b_sig, akem_pub)) |
+        (!recv_envelope(suite2, b_pq, b_ec, b_sig, akem_pub)) |
         (!recv_envelope(suite2, akem_pq, akem_ec, akem_sig, alice_pub)) |
 
         (* Honest receivers also process arbitrary/rogue-spliced peer bundles *)
         (!recv_from_any_peer(suite2, a_pq, a_ec, a_sig,
                              pk_of_sig(a_sig), pk_of_sig(b_sig), pk_of_sig(akem_sig))) |
-        (!recv_from_any_peer(suite1, b_pq, b_ec, b_sig,
+        (!recv_from_any_peer(suite2, b_pq, b_ec, b_sig,
                              pk_of_sig(a_sig), pk_of_sig(b_sig), pk_of_sig(akem_sig))) |
-        (!recv_from_any_peer(suite1, bpq_pq, bpq_ec, bpq_sig,
+        (!recv_from_any_peer(suite2, bpq_pq, bpq_ec, bpq_sig,
                              pk_of_sig(a_sig), pk_of_sig(b_sig), pk_of_sig(akem_sig))) |
         (!recv_from_any_peer(suite2, bec_pq, bec_ec, bec_sig,
                              pk_of_sig(a_sig), pk_of_sig(b_sig), pk_of_sig(akem_sig))) |
@@ -286,8 +284,8 @@ process
         (* Concurrent auth protocol (register + login) sharing the same signing keys *)
         (!auth_sign_proc(suite2, a_pq, a_ec, a_sig, purpose_register)) |
         (!auth_sign_proc(suite2, a_pq, a_ec, a_sig, purpose_login)) |
-        (!auth_sign_proc(suite1, b_pq, b_ec, b_sig, purpose_register)) |
-        (!auth_sign_proc(suite1, b_pq, b_ec, b_sig, purpose_login)) |
+        (!auth_sign_proc(suite2, b_pq, b_ec, b_sig, purpose_register)) |
+        (!auth_sign_proc(suite2, b_pq, b_ec, b_sig, purpose_login)) |
         (!auth_sign_proc(suite2, akem_pq, akem_ec, akem_sig, purpose_register)) |
         (!auth_sign_proc(suite2, akem_pq, akem_ec, akem_sig, purpose_login)) |
         (!auth_verify_proc(alice_pub)) |

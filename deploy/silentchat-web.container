@@ -1,0 +1,19 @@
+[Unit]
+Description=silent-chat web frontend
+
+[Container]
+Image=localhost/silentchat-web:latest
+ContainerName=silentchat-web
+PublishPort=127.0.0.1:8080:8080
+Memory=128m
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Tmpfs=/data
+Tmpfs=/config
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

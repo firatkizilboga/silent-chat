@@ -113,15 +113,7 @@ void testVersionAndSuiteInfo() {
     silent_identity_free(nullptr); /* NULL-safe */
 
     silent_suite_info info{};
-    CHECK(silent_get_suite_info(SILENT_SUITE_HYBRID_MLDSA, nullptr) == SILENT_ERR_BAD_ARG);
-
-    CHECK(silent_get_suite_info(SILENT_SUITE_HYBRID_MLDSA, &info) == SILENT_OK);
-    CHECK(info.suite == 1u);
-    CHECK(info.secret_len == SILENT_SUITE1_SECRET);
-    CHECK(info.public_len == SILENT_SUITE1_PUBLIC);
-    CHECK(info.kem_ct_len == SILENT_KEM_CT_LEN);
-    CHECK(info.sig_len == SILENT_SUITE1_SIGNATURE);
-    CHECK(info.overhead == SILENT_SUITE1_OVERHEAD);
+    CHECK(silent_get_suite_info(SILENT_SUITE_HYBRID_SLHDSA, nullptr) == SILENT_ERR_BAD_ARG);
 
     CHECK(silent_get_suite_info(SILENT_SUITE_HYBRID_SLHDSA, &info) == SILENT_OK);
     CHECK(info.suite == 2u);
@@ -131,7 +123,7 @@ void testVersionAndSuiteInfo() {
     CHECK(info.sig_len == SILENT_SUITE2_SIGNATURE);
     CHECK(info.overhead == SILENT_SUITE2_OVERHEAD);
 
-    for (uint8_t bad : {uint8_t(0), uint8_t(3), uint8_t(42), uint8_t(255)}) {
+    for (uint8_t bad : {uint8_t(0), uint8_t(1), uint8_t(3), uint8_t(42), uint8_t(255)}) {
         info.suite = 0xAA;
         info.overhead = 0xAA;
         CHECK(silent_get_suite_info(bad, &info) == SILENT_ERR_BAD_SUITE);
@@ -143,6 +135,8 @@ void testVersionAndSuiteInfo() {
     size_t out_len = 123;
     CHECK(silent_generate(0, buf.data(), buf.size(), &out_len) == SILENT_ERR_BAD_SUITE);
     CHECK(out_len == 0u);
+    CHECK(silent_generate(1, buf.data(), buf.size(), &out_len) == SILENT_ERR_BAD_SUITE);
+    CHECK(out_len == 0u);
     CHECK(silent_generate(SILENT_SUITE_DEFAULT, nullptr, buf.size(), &out_len) == SILENT_ERR_BAD_ARG);
     CHECK(silent_generate(SILENT_SUITE_DEFAULT, buf.data(), SILENT_SUITE2_SECRET - 1u, &out_len) == SILENT_ERR_BUFFER_TOO_SMALL);
 
@@ -152,16 +146,16 @@ void testVersionAndSuiteInfo() {
     CHECK(silent_identity_create(buf.data(), 0, &id) == SILENT_ERR_BAD_ARG);
     buf[0] = 99;
     CHECK(silent_identity_create(buf.data(), buf.size(), &id) == SILENT_ERR_BAD_SUITE);
-    buf[0] = SILENT_SUITE_HYBRID_MLDSA;
-    CHECK(silent_identity_create(buf.data(), SILENT_SUITE1_SECRET - 1u, &id) == SILENT_ERR_BAD_KEY);
+    buf[0] = SILENT_SUITE_HYBRID_SLHDSA;
+    CHECK(silent_identity_create(buf.data(), SILENT_SUITE2_SECRET - 1u, &id) == SILENT_ERR_BAD_KEY);
     CHECK(id == nullptr);
     CHECK_OSSL_CLEAN();
 }
 
 void testDeterministicReimport() {
-    std::printf("  [2] deterministic re-import from seed (Suite 1 & Suite 2)...\n");
-    for (uint8_t suite : {uint8_t(SILENT_SUITE_HYBRID_MLDSA), uint8_t(SILENT_SUITE_HYBRID_SLHDSA)}) {
-        GeneratedIdentity g1 = makeIdentity(suite);
+    std::printf("  [2] deterministic re-import from seed (Suite 2)...\n");
+    {
+        GeneratedIdentity g1 = makeIdentity(SILENT_SUITE_HYBRID_SLHDSA);
         silent_identity *raw2 = nullptr;
         CHECK(silent_identity_create(g1.secret.data(), g1.secret.size(), &raw2) == SILENT_OK);
         IdentityPtr id2(raw2);
@@ -224,9 +218,8 @@ void runRoundtrip(const GeneratedIdentity &sender, const GeneratedIdentity &reci
     CHECK_OSSL_CLEAN();
 }
 
-void testRoundtrips(const GeneratedIdentity &s1a, const GeneratedIdentity &s1b,
-                    const GeneratedIdentity &s2a, const GeneratedIdentity &s2b) {
-    std::printf("  [3] seal/open roundtrips (S1->S1, S2->S2, S1->S2, S2->S1, 0B/NULL, 1B, 64KB)...\n");
+void testRoundtrips(const GeneratedIdentity &s2a, const GeneratedIdentity &s2b) {
+    std::printf("  [3] seal/open roundtrips (Suite 2, 0B/NULL, 1B, 64KB, self-sync)...\n");
 
     std::vector<uint8_t> empty;
     std::vector<uint8_t> one_byte = {0x42u};
@@ -235,25 +228,14 @@ void testRoundtrips(const GeneratedIdentity &s1a, const GeneratedIdentity &s1b,
         big64k[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
     }
 
-    /* Suite 1 -> 1, Suite 2 -> 2, Suite 1 -> 2, Suite 2 -> 1 */
-    runRoundtrip(s1a, s1b, 1, empty, false);
-    runRoundtrip(s1a, s1b, 1, empty, true);
-    runRoundtrip(s1a, s1b, 1, one_byte, false);
-    runRoundtrip(s1a, s1b, 2, big64k, false);
-
     runRoundtrip(s2a, s2b, 1, empty, false);
     runRoundtrip(s2a, s2b, 1, empty, true);
     runRoundtrip(s2a, s2b, 1, one_byte, false);
     runRoundtrip(s2a, s2b, 2, big64k, false);
-
-    runRoundtrip(s1a, s2b, 1, one_byte, false);
-    runRoundtrip(s1a, s2b, 2, big64k, false);
-
-    runRoundtrip(s2a, s1b, 1, one_byte, false);
-    runRoundtrip(s2a, s1b, 2, big64k, false);
+    runRoundtrip(s2b, s2a, 1, one_byte, false);
+    runRoundtrip(s2b, s2a, 2, big64k, false);
 
     /* Self-sync (context 3) */
-    runRoundtrip(s1a, s1a, 3, big64k, false);
     runRoundtrip(s2a, s2a, 3, big64k, false);
 }
 
@@ -676,8 +658,8 @@ void testInvalidKeys(const GeneratedIdentity &s1, const GeneratedIdentity &s2) {
         CHECK(silent_public_validate(bad.data(), bad.size()) == SILENT_ERR_BAD_SUITE);
         bad[0] = 3u;
         CHECK(silent_public_validate(bad.data(), bad.size()) == SILENT_ERR_BAD_SUITE);
-        bad[0] = SILENT_SUITE_HYBRID_MLDSA; /* Suite 1 byte with Suite 2 length */
-        CHECK(silent_public_validate(bad.data(), bad.size()) == SILENT_ERR_BAD_KEY);
+        bad[0] = 1u; /* Retired Suite 1 must be rejected with BAD_SUITE */
+        CHECK(silent_public_validate(bad.data(), bad.size()) == SILENT_ERR_BAD_SUITE);
     }
 
     /* Invalid ML-KEM-768 public key: 12-bit coefficient >= 3329 (0x0D01) */
@@ -899,51 +881,19 @@ int main() {
     testVersionAndSuiteInfo();
     testDeterministicReimport();
 
-    GeneratedIdentity s1a = makeIdentity(SILENT_SUITE_HYBRID_MLDSA);
-    GeneratedIdentity s1b = makeIdentity(SILENT_SUITE_HYBRID_MLDSA);
     GeneratedIdentity s2a = makeIdentity(SILENT_SUITE_HYBRID_SLHDSA);
     GeneratedIdentity s2b = makeIdentity(SILENT_SUITE_HYBRID_SLHDSA);
 
-    testRoundtrips(s1a, s1b, s2a, s2b);
+    testRoundtrips(s2a, s2b);
 
-    std::printf("  [4] tamper, verify-before-decrypt & out zeroization (Suite 1 & Suite 2)...\n");
-    testTamperAndVerifyBeforeDecrypt(s1a, s1b, s1b, s1a);
+    std::printf("  [4] tamper, verify-before-decrypt & out zeroization (Suite 2)...\n");
     testTamperAndVerifyBeforeDecrypt(s2a, s2b, s2b, s2a);
-    testTamperAndVerifyBeforeDecrypt(s1a, s2b, s1b, s2a);
-    testTamperAndVerifyBeforeDecrypt(s2a, s1b, s2b, s1a);
 
-    /* Cross-suite wrong sender pub */
-    {
-        const uint8_t msg[32] = {1,2,3,4,5,6,7,8};
-        std::vector<uint8_t> env1(s1a.info.overhead + sizeof(msg));
-        size_t len1 = 0;
-        CHECK(silent_seal(s1a.id.ptr, s2b.pub.data(), s2b.pub.size(), 1,
-                          msg, sizeof(msg), env1.data(), env1.size(), &len1) == SILENT_OK);
-        std::vector<uint8_t> out(sizeof(msg), 0xA5u);
-        size_t out_len = 99u;
-        /* S1 envelope (4493B) opened with S2 pub (overhead 18240B) -> AUTH_FAILED (truncated for S2) */
-        CHECK(silent_open(s2b.id.ptr, s2a.pub.data(), s2a.pub.size(), 1,
-                          env1.data(), len1, out.data(), out.size(), &out_len) == SILENT_ERR_AUTH_FAILED);
-        CHECK(out_len == 0u);
-
-        std::vector<uint8_t> env2(s2a.info.overhead + sizeof(msg));
-        size_t len2 = 0;
-        CHECK(silent_seal(s2a.id.ptr, s1b.pub.data(), s1b.pub.size(), 1,
-                          msg, sizeof(msg), env2.data(), env2.size(), &len2) == SILENT_OK);
-        /* S2 envelope (18272B) opened with S1 pub (overhead 4461B) with big enough out -> AUTH_FAILED + out zeroed */
-        std::vector<uint8_t> big_out(len2 - s1a.info.overhead, 0xA5u);
-        out_len = 99u;
-        CHECK(silent_open(s1b.id.ptr, s1a.pub.data(), s1a.pub.size(), 1,
-                          env2.data(), len2, big_out.data(), big_out.size(), &out_len) == SILENT_ERR_AUTH_FAILED);
-        CHECK(out_len == 0u && allZero(big_out));
-        CHECK_OSSL_CLEAN();
-    }
-
-    testDefenseInDepthAeadAndKdf(s1a, s2b);
-    testOverlapGeometries(s1a, s2a);
-    testInvalidKeys(s1a, s2a);
-    testAuthProtocol(s1a, s2a);
-    testMultithreadedStress(s1a, s2a);
+    testDefenseInDepthAeadAndKdf(s2a, s2b);
+    testOverlapGeometries(s2a, s2b);
+    testInvalidKeys(s2a, s2b);
+    testAuthProtocol(s2a, s2b);
+    testMultithreadedStress(s2a, s2b);
 
     std::printf("ALL %d CHECKS PASSED (ASan/UBSan + OpenSSL error queue clean).\n", g_checks);
     return 0;

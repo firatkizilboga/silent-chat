@@ -7,7 +7,6 @@ from app.services.silent_lib import (
     SILENT_AUTH_LOGIN,
     SILENT_AUTH_REGISTER,
     SILENT_OK,
-    SILENT_SUITE_HYBRID_MLDSA,
     SILENT_SUITE_HYBRID_SLHDSA,
     get_libsilent,
 )
@@ -135,7 +134,6 @@ class _SilentIdentity:
 @pytest.mark.parametrize(
     "suite,alias",
     [
-        (SILENT_SUITE_HYBRID_MLDSA, "v2-mldsa-user"),
         (SILENT_SUITE_HYBRID_SLHDSA, "v2-slhdsa-user"),
     ],
 )

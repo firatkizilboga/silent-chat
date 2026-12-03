@@ -1,7 +1,6 @@
 // Crypto-agile WebAssembly wrapper mirroring libsilent/include/silent.h.
 import { arrayBufferToBase64, base64ToArrayBuffer } from './utils.js';
 
-export const SUITE_HYBRID_MLDSA = 1;
 export const SUITE_HYBRID_SLHDSA = 2;
 export const SUITE_DEFAULT = SUITE_HYBRID_SLHDSA;
 
@@ -55,6 +54,9 @@ function makeAllocator(mod) {
 }
 
 function getSuiteInfoSync(mod, suite) {
+    if (suite !== SUITE_HYBRID_SLHDSA) {
+        throw new Error(`Unsupported cryptographic suite: ${suite}`);
+    }
     if (suiteInfoCache.has(suite)) return suiteInfoCache.get(suite);
     const mem = makeAllocator(mod);
     try {

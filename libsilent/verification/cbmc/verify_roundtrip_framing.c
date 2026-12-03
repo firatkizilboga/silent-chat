@@ -303,12 +303,8 @@ int main(void) {
     rt_state rt;
     memset(&rt, 0, sizeof(rt));
 
-    uint8_t sender_suite = nondet_uint8();
-    uint8_t recipient_suite = nondet_uint8();
-    __CPROVER_assume(sender_suite == (uint8_t)SILENT_SUITE_HYBRID_MLDSA ||
-                     sender_suite == (uint8_t)SILENT_SUITE_HYBRID_SLHDSA);
-    __CPROVER_assume(recipient_suite == (uint8_t)SILENT_SUITE_HYBRID_MLDSA ||
-                     recipient_suite == (uint8_t)SILENT_SUITE_HYBRID_SLHDSA);
+    uint8_t sender_suite = (uint8_t)SILENT_SUITE_HYBRID_SLHDSA;
+    uint8_t recipient_suite = (uint8_t)SILENT_SUITE_HYBRID_SLHDSA;
 
     silent_suite_info sinfo, rinfo;
     silent_get_suite_info(sender_suite, &sinfo);

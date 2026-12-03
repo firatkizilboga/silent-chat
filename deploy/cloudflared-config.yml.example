@@ -1,0 +1,9 @@
+# Copy to /home/hosting/.cloudflared/config.yml after: cloudflared tunnel create homelab
+tunnel: homelab
+credentials-file: /home/hosting/.cloudflared/<TUNNEL-UUID>.json
+ingress:
+  - hostname: chat.YOURDOMAIN.com
+    service: http://127.0.0.1:8080
+  - hostname: chat-api.YOURDOMAIN.com
+    service: http://127.0.0.1:8000   # websockets (/ws) work through tunnels
+  - service: http_status:404

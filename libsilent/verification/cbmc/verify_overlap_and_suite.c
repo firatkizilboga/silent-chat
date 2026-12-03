@@ -33,22 +33,7 @@ static void verify_suite_info(void) {
     info.overhead = 0xAAu;
 
     st = silent_get_suite_info(suite, &info);
-    if (suite == (uint8_t)SILENT_SUITE_HYBRID_MLDSA) {
-        __CPROVER_assert(st == SILENT_OK, "Suite 1 must succeed");
-        __CPROVER_assert(info.suite == 1u, "Suite 1 id");
-        __CPROVER_assert(info.secret_len == SILENT_SUITE1_SECRET, "Suite 1 secret_len");
-        __CPROVER_assert(info.public_len == SILENT_SUITE1_PUBLIC, "Suite 1 public_len");
-        __CPROVER_assert(info.kem_ct_len == SILENT_KEM_CT_LEN, "Suite 1 kem_ct_len");
-        __CPROVER_assert(info.sig_len == SILENT_SUITE1_SIGNATURE, "Suite 1 sig_len");
-        __CPROVER_assert(info.overhead == SILENT_SUITE1_OVERHEAD, "Suite 1 overhead");
-        __CPROVER_assert(info.overhead == info.sig_len + SILENT_MAGIC_LEN +
-                                          info.kem_ct_len + SILENT_IV_LEN + SILENT_TAG_LEN,
-                         "Suite 1 overhead formula");
-        __CPROVER_assert(info.secret_len <= SILENT_MAX_SECRET, "Suite 1 max secret");
-        __CPROVER_assert(info.public_len <= SILENT_MAX_PUBLIC, "Suite 1 max public");
-        __CPROVER_assert(info.sig_len <= SILENT_MAX_SIGNATURE, "Suite 1 max sig");
-        __CPROVER_assert(info.overhead <= SILENT_MAX_OVERHEAD, "Suite 1 max overhead");
-    } else if (suite == (uint8_t)SILENT_SUITE_HYBRID_SLHDSA) {
+    if (suite == (uint8_t)SILENT_SUITE_HYBRID_SLHDSA) {
         __CPROVER_assert(st == SILENT_OK, "Suite 2 must succeed");
         __CPROVER_assert(info.suite == 2u, "Suite 2 id");
         __CPROVER_assert(info.secret_len == SILENT_SUITE2_SECRET, "Suite 2 secret_len");

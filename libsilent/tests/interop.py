@@ -8,12 +8,11 @@ from pathlib import Path
 
 SILENT_OK = 0
 SILENT_ERR_AUTH_FAILED = -6
-SILENT_SUITE_HYBRID_MLDSA = 1
 SILENT_SUITE_HYBRID_SLHDSA = 2
 SILENT_AUTH_REGISTER = 1
 SILENT_AUTH_LOGIN = 2
 SILENT_MAX_SECRET = 145
-SILENT_MAX_PUBLIC = 3169
+SILENT_MAX_PUBLIC = 1249
 SILENT_MAX_SIGNATURE = 17088
 
 
@@ -93,7 +92,7 @@ def suite_info(suite):
 
 payload = bytes(range(256)) + b"\0silent-v2"
 
-for native_suite in (SILENT_SUITE_HYBRID_MLDSA, SILENT_SUITE_HYBRID_SLHDSA):
+for native_suite in (SILENT_SUITE_HYBRID_SLHDSA,):
     ninfo = suite_info(native_suite)
     sec_buf = ctypes.create_string_buffer(SILENT_MAX_SECRET)
     sec_len = ctypes.c_size_t(0)
@@ -108,7 +107,7 @@ for native_suite in (SILENT_SUITE_HYBRID_MLDSA, SILENT_SUITE_HYBRID_SLHDSA):
         assert lib.silent_identity_public(nid, pub_buf, SILENT_MAX_PUBLIC, ctypes.byref(pub_len)) == SILENT_OK
         native_pub = pub_buf.raw[:pub_len.value]
 
-        for wasm_suite in (SILENT_SUITE_HYBRID_MLDSA, SILENT_SUITE_HYBRID_SLHDSA):
+        for wasm_suite in (SILENT_SUITE_HYBRID_SLHDSA,):
             winfo = suite_info(wasm_suite)
             peer = js({"op": "generate", "suite": wasm_suite})
             wasm_pub = base64.b64decode(peer["public"])
@@ -155,4 +154,4 @@ for native_suite in (SILENT_SUITE_HYBRID_MLDSA, SILENT_SUITE_HYBRID_SLHDSA):
     finally:
         lib.silent_identity_free(nid)
 
-print("Native and WASM v2 interoperability (Suite 1 & Suite 2 + cross-suite) passed.")
+print("Native and WASM v2 interoperability (Suite 2: ML-KEM-768 + X25519 + SLH-DSA-SHA2-128f) passed.")
