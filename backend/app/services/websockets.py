@@ -108,15 +108,24 @@ class ConnectionManager:
                 self.subscribers_of.pop(subscribee, None)
 
     async def send_personal_message(self, message: dict, user_alias: str) -> bool:
-        if user_alias in self.active_connections:
-            for connection in self.active_connections[user_alias]:
-                try:
-                    await connection.send_json(message)
-                except Exception as e:
-                    logger.error(f"Error sending to {user_alias}: {e}")
-                    return False
-            return True
-        return False
+        connections = list(self.active_connections.get(user_alias, ()))
+        if not connections:
+            return False
+
+        delivered = False
+        dead: List[WebSocket] = []
+        for connection in connections:
+            try:
+                await connection.send_json(message)
+                delivered = True
+            except Exception as e:
+                logger.error(f"Error sending to {user_alias}: {e}")
+                dead.append(connection)
+
+        for connection in dead:
+            await self.disconnect(connection, user_alias)
+
+        return delivered
 
 
 # Global instance

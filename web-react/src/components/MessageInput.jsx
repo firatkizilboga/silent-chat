@@ -9,57 +9,29 @@ import { sendMessage, sendFile } from '../lib/api';
 
 export default function MessageInput({ currentPeer, disabled }) {
     const { state, dispatch } = useApp();
-    const [text, setText] = useState('');
-    const [sending, setSending] = useState(false);
+    const [drafts, setDrafts] = useState({});
+    const text = drafts[currentPeer] ?? '';
+    const setText = value => setDrafts(previous => ({ ...previous, [currentPeer]: value }));
     const inputRef = useRef(null);
     const fileInputRef = useRef(null);
     const cameraInputRef = useRef(null);
 
-    // Auto-focus input when peer changes or becomes enabled
     useEffect(() => {
-        if (!disabled && currentPeer) {
-            inputRef.current?.focus();
+        if (!disabled && currentPeer && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+            inputRef.current?.focus({ preventScroll: true });
         }
     }, [disabled, currentPeer]);
 
-    const handleSubmit = async (e) => {
+    const handleSubmit = (e) => {
         e.preventDefault();
         const messageText = text.trim();
-        if (!messageText || !currentPeer || sending) return;
-
-        // Clear input immediately and keep focus
+        if (!messageText || !currentPeer) return;
         setText('');
-        setSending(true);
-        
-        try {
-            await sendMessage(currentPeer, messageText, state, dispatch);
-        } catch (e) {
-            console.error("Send failed:", e);
-            alert("Failed to send message: " + e.message);
-            // Restore text on failure
-            setText(messageText);
-        } finally {
-            setSending(false);
-            // Ensure focus is restored
-            inputRef.current?.focus();
-        }
+        sendMessage(currentPeer, messageText, state, dispatch);
     };
 
-    const handleFileSelect = async (file) => {
-        if (!file || !currentPeer) return;
-
-        setSending(true);
-        try {
-            console.log('[Attach] Sending file:', file.name, file.type);
-            await sendFile(currentPeer, file, state, dispatch);
-            console.log('[Attach] File sent successfully');
-        } catch (e) {
-            console.error("Attachment failed:", e);
-            alert("Failed to send attachment: " + e.message);
-        } finally {
-            setSending(false);
-            inputRef.current?.focus();
-        }
+    const handleFileSelect = file => {
+        if (file && currentPeer) sendFile(currentPeer, file, state, dispatch);
     };
 
     return (
@@ -89,7 +61,7 @@ export default function MessageInput({ currentPeer, disabled }) {
                 type="button"
                 className="icon-btn attach-btn"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={disabled || sending}
+                disabled={disabled}
                 title="attach file"
             >
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -101,7 +73,7 @@ export default function MessageInput({ currentPeer, disabled }) {
                 type="button"
                 className="icon-btn camera-btn"
                 onClick={() => cameraInputRef.current?.click()}
-                disabled={disabled || sending}
+                disabled={disabled}
                 title="take photo"
             >
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -124,17 +96,14 @@ export default function MessageInput({ currentPeer, disabled }) {
             <button
                 type="submit"
                 className="icon-btn send-btn"
-                disabled={disabled || sending || !text.trim()}
+                disabled={disabled || !text.trim()}
+                onMouseDown={event => event.preventDefault()}
                 title="send"
             >
-                {sending ? (
-                    <div className="spinner-small" />
-                ) : (
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <line x1="22" y1="2" x2="11" y2="13" />
-                        <polygon points="22 2 15 22 11 13 2 9 22 2" />
-                    </svg>
-                )}
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <line x1="22" y1="2" x2="11" y2="13" />
+                    <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                </svg>
             </button>
         </form>
     );

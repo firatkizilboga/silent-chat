@@ -6,8 +6,10 @@ from contextlib import asynccontextmanager, suppress
 from app.core.config import settings
 from app.db import db
 from app.services.silent_lib import get_libsilent
+from app.services.webpush import get_vapid_keys
 from app.apis import auth as auth_router
 from app.apis import messaging as messaging_router
+from app.apis import push as push_router
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,7 @@ async def _file_cleanup_loop():
 async def lifespan(app: FastAPI):
     get_libsilent()
     await db.init_db()
+    await get_vapid_keys()
     cleanup_task = asyncio.create_task(_file_cleanup_loop())
     try:
         yield
@@ -53,6 +56,7 @@ app.add_middleware(
 )
 
 app.include_router(auth_router.router, prefix="/auth", tags=["Authentication"])
+app.include_router(push_router.router, prefix="/push", tags=["Push Notifications"])
 app.include_router(messaging_router.router)
 
 

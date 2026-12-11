@@ -344,3 +344,47 @@ def test_expired_files_cleanup(client: TestClient, registered_alice, registered_
     resp_fresh = client.get(f"/files/{fresh_id}", headers={"Authorization": f"Bearer {bob_token}"})
     assert resp_fresh.status_code == 200
     assert resp_fresh.json()["encryptedContent"] == "FRESH_FILE_BLOB"
+
+
+@pytest.mark.parametrize("kind", ["TEXT", "FILE"])
+def test_retry_commits_and_notifies_once(client, registered_alice, registered_bob, kind, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from app.apis import messaging
+
+    send = AsyncMock()
+    push = Mock()
+    monkeypatch.setattr(messaging.manager, "send_personal_message", send)
+    monkeypatch.setattr(messaging, "schedule_push_to_user", push)
+    headers = {"Authorization": f"Bearer {get_jwt_for_user(client, registered_alice)}"}
+    payload = {
+        "recipientAlias": registered_bob["alias"],
+        "type": kind,
+        "clientMsgId": "retry-one",
+        "encryptedMessage": "first",
+        "signature": "sig1",
+    }
+    receipts = []
+    for body in (payload, dict(payload, encryptedMessage="resealed", signature="sig2")):
+        response = client.post("/messages", json=body, headers=headers)
+        assert response.status_code == 202
+        receipts.append(response.json())
+    assert receipts[0] == receipts[1]
+    send.assert_awaited_once()
+    push.assert_called_once()
+
+    # Two intentional sends with identical content must stay separate.
+    assert client.post("/messages", json=dict(payload, clientMsgId="another"), headers=headers).status_code == 202
+    recipient = {"Authorization": f"Bearer {get_jwt_for_user(client, registered_bob)}"}
+    messages = client.get("/messages?timeout_seconds=0", headers=recipient).json()
+    assert [m["signature"] for m in messages] == ["sig1", "sig1"]
+    assert messages[0]["id"] == receipts[0]["id"]
+    assert messages[0]["serverTimestamp"] == receipts[0]["serverTimestamp"]
+    query = {"sentClientIds": ["another"], "receivedIds": [messages[0]["id"]]}
+    sender_times = client.post("/messages/times", json=query, headers=headers).json()
+    recipient_times = client.post("/messages/times", json=query, headers=recipient).json()
+    assert [row["id"] for row in sender_times] == [messages[1]["id"]]
+    assert [row["id"] for row in recipient_times] == [messages[0]["id"]]
+    if kind == "FILE":
+        import json
+        file_id = json.loads(messages[0]["encryptedMessage"])["fileId"]
+        assert client.get(f"/files/{file_id}", headers=recipient).json()["encryptedContent"] == "first"

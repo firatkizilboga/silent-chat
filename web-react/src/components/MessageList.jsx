@@ -2,125 +2,257 @@
  * SilentChat - Message List Component
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
-import { escapeHtml, formatFileSize, getFileIcon } from '../lib/utils';
+import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+    dataUrlToBlob,
+    formatFileSize,
+    getFileIcon,
+    resolveAttachmentMimeType,
+} from '../lib/utils';
+import { messageKey } from '../lib/messages';
+import { registerStreamableMedia } from '../lib/mediaSw';
 
-function Attachment({ attachment, onImageLoad }) {
+function createAttachmentMediaStore(data, mimeType, fileName, streamable) {
+    let snapshot = { playbackUrl: null, downloadUrl: null };
+    return {
+        subscribe(onStoreChange) {
+            if (typeof data !== 'string' || !data.startsWith('data:')) {
+                return () => {};
+            }
+            const blob = dataUrlToBlob(data, mimeType);
+            if (!blob) {
+                snapshot = { playbackUrl: data, downloadUrl: data };
+                onStoreChange();
+                return () => {};
+            }
+
+            let disposed = false;
+            let swHandle = null;
+            const blobUrl = URL.createObjectURL(blob);
+
+            if (!streamable) {
+                snapshot = { playbackUrl: blobUrl, downloadUrl: blobUrl };
+                onStoreChange();
+            } else {
+                snapshot = { playbackUrl: null, downloadUrl: blobUrl };
+                onStoreChange();
+
+                registerStreamableMedia(blob, mimeType, fileName)
+                    .then((handle) => {
+                        if (disposed) {
+                            handle?.release();
+                            return;
+                        }
+                        swHandle = handle;
+                        snapshot = {
+                            playbackUrl: handle?.url || blobUrl,
+                            downloadUrl: blobUrl,
+                        };
+                        onStoreChange();
+                    })
+                    .catch(() => {
+                        if (disposed) return;
+                        snapshot = { playbackUrl: blobUrl, downloadUrl: blobUrl };
+                        onStoreChange();
+                    });
+            }
+
+            return () => {
+                disposed = true;
+                swHandle?.release();
+                swHandle = null;
+                snapshot = { playbackUrl: null, downloadUrl: null };
+                URL.revokeObjectURL(blobUrl);
+            };
+        },
+        getSnapshot() {
+            return snapshot;
+        },
+    };
+}
+
+const EMPTY_MEDIA_SNAPSHOT = { playbackUrl: null, downloadUrl: null };
+
+function useAttachmentMedia(data, mimeType, fileName, streamable) {
+    const store = useMemo(
+        () => createAttachmentMediaStore(data, mimeType, fileName, streamable),
+        [data, mimeType, fileName, streamable]
+    );
+    const urls = useSyncExternalStore(store.subscribe, store.getSnapshot, () => EMPTY_MEDIA_SNAPSHOT);
+    if (typeof data === 'string' && data.startsWith('data:')) {
+        return urls;
+    }
+    return { playbackUrl: data, downloadUrl: data };
+}
+
+function ensurePlaybackAudioSession() {
+    if (typeof navigator !== 'undefined' && navigator.audioSession) {
+        try {
+            navigator.audioSession.type = 'playback';
+        } catch {
+            // Ignore browsers that restrict audioSession transitions
+        }
+    }
+}
+
+function DownloadIcon() {
+    return (
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+        </svg>
+    );
+}
+
+function Attachment({ attachment, onDownload }) {
     const { type, name, data, size } = attachment;
+    const resolvedType = resolveAttachmentMimeType(type, name, data);
+    const isVideo = resolvedType.startsWith('video/');
+    const isAudio = resolvedType.startsWith('audio/');
+    const { playbackUrl, downloadUrl } = useAttachmentMedia(data, resolvedType, name, isVideo || isAudio);
     const sizeStr = formatFileSize(size);
+    const requestDownload = () => onDownload({ url: downloadUrl, name });
+    const download = downloadUrl && (
+        <button type="button" className="download-link" title={`Download ${name}`} onClick={requestDownload}>
+            <DownloadIcon />
+        </button>
+    );
 
-    if (type.startsWith('image/')) {
+    if (resolvedType.startsWith('image/')) {
         return (
-            <div className="message-attachment">
-                <img src={data} alt={name} loading="lazy" onLoad={onImageLoad} />
-                <a href={data} download={name} className="download-link">📥 Download</a>
+            <div className="message-attachment image-attachment">
+                {playbackUrl && <img src={playbackUrl} alt={name} loading="lazy" />}
+                {download}
             </div>
         );
     }
 
-    if (type.startsWith('video/')) {
+    if (isVideo) {
         return (
             <div className="message-attachment">
-                <video src={data} controls />
-                <a href={data} download={name} className="download-link">📥 Download</a>
+                {playbackUrl && (
+                    <video
+                        key={playbackUrl}
+                        controls
+                        controlsList="nodownload"
+                        playsInline
+                        preload="metadata"
+                        onPointerDown={ensurePlaybackAudioSession}
+                        onPlay={ensurePlaybackAudioSession}
+                    >
+                        <source src={playbackUrl} type={resolvedType} />
+                        <source src={playbackUrl} />
+                    </video>
+                )}
+                {download}
             </div>
         );
     }
 
-    if (type.startsWith('audio/')) {
+    if (isAudio) {
         return (
             <div className="message-attachment">
-                <audio src={data} controls />
-                <a href={data} download={name} className="download-link">📥 Download</a>
+                {playbackUrl && (
+                    <audio
+                        key={playbackUrl}
+                        controls
+                        controlsList="nodownload"
+                        preload="metadata"
+                        onPointerDown={ensurePlaybackAudioSession}
+                        onPlay={ensurePlaybackAudioSession}
+                    >
+                        <source src={playbackUrl} type={resolvedType} />
+                        <source src={playbackUrl} />
+                    </audio>
+                )}
+                {download}
             </div>
         );
     }
 
     // Generic file
-    const icon = getFileIcon(type);
+    const icon = getFileIcon(resolvedType);
     return (
         <div className="message-attachment">
-            <a href={data} download={name} className="file-download">
-                <div className="file-info">
+            <button type="button" className="file-download" title={`Download ${name}`}
+                disabled={!downloadUrl} onClick={requestDownload}>
+                <span className="file-info">
                     <span className="file-icon">{icon}</span>
                     <span className="file-name">{name}</span>
                     <span className="file-size">{sizeStr}</span>
-                    <span className="download-icon">📥</span>
-                </div>
-            </a>
+                    <DownloadIcon />
+                </span>
+            </button>
         </div>
     );
 }
 
-export default function MessageList({ messages, currentPeer, isLoading = false, hasMore = false, onLoadOlder }) {
+export default function MessageList({ messages, currentPeer, isLoading, hasMore, onLoadOlder, onRetry }) {
+    const warningRef = useRef(null);
+    const [download, setDownload] = useState(null);
+    const requestDownload = file => {
+        setDownload(file);
+        warningRef.current.showModal();
+    };
+
     const containerRef = useRef(null);
-    const prevSnapshotRef = useRef(null);
-    const shouldAutoScrollRef = useRef(true);
-    const olderLoadAnchorRef = useRef(null);
+    const contentRef = useRef(null);
+    const followBottom = useRef(true);
+    const olderAnchor = useRef(null);
+    const lastClientHeight = useRef(0);
+    const lastNewestKey = useRef(null);
 
-    const sortedMessages = useMemo(
-        () => [...messages].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0)),
-        [messages]
-    );
-    const getMessageKey = (message) => `${message?.msgId ?? message?.id ?? ''}:${message?.timestamp ?? 0}`;
-
-    const scrollToBottom = () => {
-        if (containerRef.current) {
-            containerRef.current.scrollTop = containerRef.current.scrollHeight;
+    const handleScroll = event => {
+        const list = event.currentTarget;
+        // A viewport shrink (e.g. mobile keyboard opening) can fire scroll
+        // before ResizeObserver runs; preserve followBottom until align().
+        if (lastClientHeight.current && list.clientHeight !== lastClientHeight.current) {
+            lastClientHeight.current = list.clientHeight;
+            return;
         }
+        followBottom.current = list.scrollHeight - list.scrollTop - list.clientHeight < 32;
     };
 
     const handleLoadOlder = () => {
-        const container = containerRef.current;
-        if (container) {
-            olderLoadAnchorRef.current = {
-                scrollHeight: container.scrollHeight,
-                scrollTop: container.scrollTop
-            };
-        }
+        const row = contentRef.current?.querySelector('.message-bubble');
+        if (row) olderAnchor.current = { row, top: row.getBoundingClientRect().top };
+        followBottom.current = false;
         onLoadOlder?.();
     };
 
     useLayoutEffect(() => {
-        const container = containerRef.current;
-        if (!container) return;
+        const list = containerRef.current;
+        const content = contentRef.current;
+        if (!list || !content) return;
 
-        const newest = sortedMessages[sortedMessages.length - 1];
-        const newestKey = newest ? getMessageKey(newest) : null;
-        const prev = prevSnapshotRef.current;
+        lastClientHeight.current = list.clientHeight;
 
-        if (olderLoadAnchorRef.current) {
-            const anchor = olderLoadAnchorRef.current;
-            const heightDelta = container.scrollHeight - anchor.scrollHeight;
-            container.scrollTop = anchor.scrollTop + heightDelta;
-            olderLoadAnchorRef.current = null;
-            shouldAutoScrollRef.current = false;
-        } else {
-            shouldAutoScrollRef.current = true;
+        const newest = messages.at(-1);
+        const newestKey = newest ? messageKey(newest) : null;
+        if (newestKey && newestKey !== lastNewestKey.current) {
+            if (lastNewestKey.current !== null && newest.sender === 'Me' && newest.status === 'sending') {
+                followBottom.current = true;
+            }
+            lastNewestKey.current = newestKey;
         }
 
-        prevSnapshotRef.current = {
-            count: sortedMessages.length,
-            newestKey,
-            scrollHeight: container.scrollHeight,
-            scrollTop: container.scrollTop
+        if (olderAnchor.current && !isLoading) {
+            const { row, top } = olderAnchor.current;
+            if (row.isConnected) list.scrollTop += row.getBoundingClientRect().top - top;
+            olderAnchor.current = null;
+        }
+        // Also follow media decoding and keyboard resizes, but only when
+        // the reader was already at the bottom before the layout changed.
+        const align = () => {
+            lastClientHeight.current = list.clientHeight;
+            if (followBottom.current) list.scrollTop = list.scrollHeight;
         };
-    }, [sortedMessages]);
-
-    // Auto-scroll to bottom for new messages, not older-page prepends
-    useEffect(() => {
-        if (!shouldAutoScrollRef.current) return;
-        scrollToBottom();
-        const timeout = setTimeout(scrollToBottom, 50);
-        return () => clearTimeout(timeout);
-    }, [sortedMessages]);
-
-    // Handle image load to scroll again if needed
-    const handleImageLoad = () => {
-        if (shouldAutoScrollRef.current) {
-            scrollToBottom();
-        }
-    };
+        align();
+        const observer = new ResizeObserver(align);
+        observer.observe(list);
+        observer.observe(content);
+        return () => observer.disconnect();
+    }, [messages, isLoading]);
 
     if (!currentPeer) {
         return (
@@ -166,42 +298,71 @@ export default function MessageList({ messages, currentPeer, isLoading = false, 
     };
 
     return (
-        <div className="messages-container" id="messagesContainer" ref={containerRef}>
-            {hasMore && (
-                <div className="empty-state">
-                    <button className="import-identity-btn" onClick={handleLoadOlder} disabled={isLoading}>
-                        load older messages
-                    </button>
-                </div>
-            )}
-            {sortedMessages.map((msg, index) => {
-                const isSent = msg.sender === 'Me';
-                const prevMsg = sortedMessages[index - 1];
-                const showDayLabel = msg.timestamp && (!prevMsg || !prevMsg.timestamp ||
-                    new Date(msg.timestamp).toDateString() !== new Date(prevMsg.timestamp).toDateString());
-                return (
-                    <div key={index} className={`message-row ${isSent ? 'sent' : 'received'}`}>
-                        {showDayLabel && (
-                            <div className="day-label">{getDayLabel(msg.timestamp)}</div>
-                        )}
-                        <div className={`message ${isSent ? 'sent' : 'received'}`}>
-                            <div className="message-bubble">
-                                {msg.attachment && (
-                                    <Attachment attachment={msg.attachment} onImageLoad={handleImageLoad} />
-                                )}
-                                {msg.text && (
-                                    <div dangerouslySetInnerHTML={{ __html: escapeHtml(msg.text) }} />
-                                )}
-                                {msg.timestamp && (
-                                    <span className="message-time">
-                                        {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                                    </span>
-                                )}
+        <div className="messages-container" id="messagesContainer" ref={containerRef} onScroll={handleScroll}>
+            <div className="message-stack" ref={contentRef}>
+                {hasMore && (
+                    <div className="empty-state">
+                        <button className="import-identity-btn" onClick={handleLoadOlder} disabled={isLoading}>
+                            load older messages
+                        </button>
+                    </div>
+                )}
+                {messages.map((msg, index) => {
+                    const isSent = msg.sender === 'Me';
+                    const prevMsg = messages[index - 1];
+                    const showDayLabel = msg.timestamp && (!prevMsg || !prevMsg.timestamp ||
+                        new Date(msg.timestamp).toDateString() !== new Date(prevMsg.timestamp).toDateString());
+                    return (
+                        <div key={messageKey(msg)} className={`message-row ${isSent ? 'sent' : 'received'}`}>
+                            {showDayLabel && (
+                                <div className="day-label">{getDayLabel(msg.timestamp)}</div>
+                            )}
+                            <div className={`message ${isSent ? 'sent' : 'received'}`}>
+                                <div className="message-bubble">
+                                    {msg.attachment && (
+                                        <Attachment attachment={msg.attachment} onDownload={requestDownload} />
+                                    )}
+                                    {msg.text && (
+                                        <div>{msg.text}</div>
+                                    )}
+                                    {msg.file && !msg.attachment && <div>{msg.file.name}</div>}
+                                    {msg.status === 'sending' && <span className="delivery-status" role="status">Sending…</span>}
+                                    {msg.status === 'failed' && (
+                                        <button className="delivery-status" title={msg.error} onClick={() => onRetry(msg)}>
+                                            Failed — tap to retry
+                                        </button>
+                                    )}
+                                    {msg.timestamp && (
+                                        <span className="message-time">
+                                            {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                        </span>
+                                    )}
+                                </div>
                             </div>
                         </div>
-                    </div>
-                );
-            })}
+                    );
+                })}
+            </div>
+            <dialog ref={warningRef} className="download-warning" role="alertdialog"
+                aria-labelledby="download-title" aria-describedby="download-risk"
+                onClose={() => setDownload(null)}>
+                <h2 id="download-title">Download unencrypted file?</h2>
+                <p id="download-risk">
+                    This saves a copy outside SilentChat. If your downloads sync to the cloud,
+                    anyone with access to that folder could read the file.
+                </p>
+                <div>
+                    <button type="button" className="btn btn-primary" onClick={() => warningRef.current.close()}>
+                        Cancel
+                    </button>
+                    {download && (
+                        <a className="btn btn-secondary" href={download.url} download={download.name}
+                            onClick={() => warningRef.current.close()}>
+                            Download anyway
+                        </a>
+                    )}
+                </div>
+            </dialog>
         </div>
     );
 }

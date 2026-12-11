@@ -4,7 +4,6 @@
 
 import { useState, useRef } from 'react';
 import { useApp } from '../context/AppContext.jsx';
-import { requestNotificationPermission } from '../lib/utils';
 
 export default function LoginScreen() {
     const { state, login, importIdentity } = useApp();
@@ -14,7 +13,6 @@ export default function LoginScreen() {
     const handleSubmit = async (e) => {
         e.preventDefault();
         if (!alias.trim()) return;
-        requestNotificationPermission();
         await login(alias.trim());
     };
 
@@ -36,6 +34,9 @@ export default function LoginScreen() {
                             value={alias}
                             onChange={(e) => setAlias(e.target.value)}
                             autoComplete="off"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
                             autoFocus
                         />
                     </div>
@@ -72,10 +73,32 @@ export default function LoginScreen() {
                     >
                         import identity from file
                     </button>
+                    <button
+                        type="button"
+                        className="import-identity-btn"
+                        style={{ marginLeft: '12px' }}
+                        onClick={async () => {
+                            let text = '';
+                            if (navigator.clipboard?.readText) {
+                                try {
+                                    text = await navigator.clipboard.readText();
+                                } catch {
+                                    // Fall back to prompt if clipboard read permission denied
+                                }
+                            }
+                            if (!text || !text.includes('sc2:')) {
+                                text = window.prompt('Paste your SilentChat identity backup (# SilentChat identity: ... and sc2:...):') || '';
+                            }
+                            if (text.trim()) {
+                                importIdentity(text);
+                            }
+                        }}
+                    >
+                        paste identity
+                    </button>
                     <input
                         ref={fileRef}
                         type="file"
-                        accept=".pem"
                         style={{ display: 'none' }}
                         onChange={(e) => {
                             const file = e.target.files[0];

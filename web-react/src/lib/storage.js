@@ -1,26 +1,62 @@
+import { signatureKey } from './messages.js';
 import { identity } from './silent.js';
 /**
  * SilentChat - IndexedDB Storage Service
- * v2: at-rest encryption, compound [peer,timestamp] index
+ * v3: at-rest encryption, peer history and outgoing message indexes
  */
 
 import { encryptAtRest, decryptAtRest } from './crypto.js';
 
 const DB_NAME = 'SilentChatDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const PEER_KEY_PINS_KEY = 'peerKeyPins';
 
 class StorageService {
     constructor() {
         this.db = null;
+        this.initPromise = null;
+    }
+
+    _resetConnection() {
+        const old = this.db;
+        this.db = null;
+        this.initPromise = null;
+        if (old) {
+            try {
+                old.onclose = null;
+                old.onversionchange = null;
+                old.close();
+            } catch {
+                // Ignore already-closed handles
+            }
+        }
+    }
+
+    static _isClosingError(err) {
+        if (!err) return false;
+        if (err.name === 'InvalidStateError') return true;
+        const msg = String(err.message || '');
+        return /database connection is closing|connection.*clos/i.test(msg);
     }
 
     async init() {
-        if (this.db) return;
-        return new Promise((resolve, reject) => {
+        // This document is discarded after logout. Pending saves and uploads
+        // must never reopen the database in the meantime.
+        if (this.signingOut) throw new DOMException('Signed out', 'AbortError');
+        if (this.db) return this.db;
+        if (this.initPromise) return this.initPromise;
+
+        this.initPromise = new Promise((resolve, reject) => {
             const request = indexedDB.open(DB_NAME, DB_VERSION);
 
-            request.onerror = e => reject(e.target.error);
+            request.onerror = e => {
+                this.initPromise = null;
+                reject(e.target.error);
+            };
+
+            request.onblocked = () => {
+                console.warn('[Storage] IndexedDB open blocked by another connection');
+            };
 
             request.onupgradeneeded = e => {
                 const db = e.target.result;
@@ -44,13 +80,51 @@ class StorageService {
                         store.createIndex('msgId', 'msgId', { unique: false });
                     }
                 }
+                if (e.oldVersion < 3) {
+                    const store = e.target.transaction.objectStore('messages');
+                    store.createIndex('peer_client', ['peer', 'clientMsgId']);
+                    // A v2 socket may have moved this cursor past missing messages.
+                    // Replay once on upgrade, reusing stored signatures and IDs.
+                    e.target.transaction.objectStore('config').delete('lastMessageId');
+                }
             };
 
             request.onsuccess = e => {
-                this.db = e.target.result;
-                resolve();
+                const database = e.target.result;
+                database.onclose = () => {
+                    console.warn('[Storage] IndexedDB connection closed unexpectedly; will reopen on next transaction');
+                    if (this.db === database) {
+                        this.db = null;
+                        this.initPromise = null;
+                    }
+                };
+                database.onversionchange = event => {
+                    // deleteDatabase notifies every other tab before the wipe.
+                    // A fresh open from the reloaded tab queues behind deletion.
+                    if (event.newVersion === null) {
+                        this.signingOut = true;
+                        database.close();
+                        window.location.reload();
+                        return;
+                    }
+                    console.warn('[Storage] IndexedDB versionchange received; closing stale connection');
+                    if (this.db === database) {
+                        this.db = null;
+                        this.initPromise = null;
+                    }
+                    try {
+                        database.close();
+                    } catch {
+                        // Ignore close errors
+                    }
+                };
+                this.db = database;
+                this.initPromise = null;
+                resolve(database);
             };
         });
+
+        return this.initPromise;
     }
 
     async setConfig(key, value) {
@@ -78,42 +152,64 @@ class StorageService {
     }
 
     async addMessage(msg, atRestKey) {
-        await this.init();
-
-        const { peer, timestamp, msgId } = msg;
-
-        // Dedup by msgId using index instead of full scan
-        if (msgId) {
-            const existing = await this.runTransaction('messages', 'readonly', store =>
-                store.index('msgId').get(msgId)
-            );
-            if (existing) {
-                console.log('[Storage] Skipping duplicate msgId:', msgId);
-                return;
+        const { peer, timestamp, msgId = null, orderId, id: _id, file: _file, ...body } = msg;
+        // Only our own authenticated self-copy can identify a local send.
+        const clientMsgId = msg.sender === 'Me' ? msg.clientMsgId : null;
+        const isFailed = body.status === 'failed';
+        const stored = atRestKey
+            ? {
+                peer,
+                timestamp,
+                orderId,
+                msgId,
+                clientMsgId,
+                ...(isFailed ? { failed: true } : {}),
+                encrypted: await encryptAtRest(atRestKey, body),
             }
-        }
+            : { ...msg, ...(isFailed ? { failed: true } : {}) };
 
-        let stored;
-        if (atRestKey) {
-            const { peer: _p, timestamp: _t, msgId: _m, id: _id, ...rest } = msg;
-            const encrypted = await encryptAtRest(atRestKey, rest);
-            stored = { peer, timestamp: timestamp || Date.now(), msgId: msgId || null, encrypted };
-        } else {
-            stored = msg;
-        }
-
-        return this.runTransaction('messages', 'readwrite', store => store.add(stored));
+        // A single readwrite transaction serializes concurrent poll/socket delivery,
+        // including deliveries in different tabs. Resolve only after commit.
+        return this.withTransaction('messages', 'readwrite', (tx, resolve, reject) => {
+            const store = tx.objectStore('messages');
+            let inserted = false;
+            const insert = () => {
+                store.add(stored);
+                inserted = true;
+            };
+            const checkClient = () => {
+                if (!clientMsgId) return insert();
+                const req = store.index('peer_client').get([peer, clientMsgId]);
+                req.onsuccess = () => {
+                    const existing = req.result;
+                    if (existing === undefined) {
+                        insert();
+                    } else if (existing.failed) {
+                        // Replace a persisted failed attempt on retry or self-sync confirmation.
+                        store.put({ ...stored, id: existing.id });
+                        inserted = !isFailed;
+                    }
+                };
+            };
+            tx.oncomplete = () => resolve(inserted);
+            tx.onabort = () => reject(tx.error || new Error('Message write aborted'));
+            if (msgId == null) return checkClient();
+            const req = store.index('msgId').getKey(msgId);
+            req.onsuccess = () => {
+                if (req.result === undefined) checkClient();
+            };
+        });
     }
 
     async getMessagesByPeer(peer, atRestKey, { limit = 100, before = Date.now() + 1e12 } = {}) {
         await this.init();
 
         // Collect records inside IDB transaction (no async inside cursor)
-        const records = await new Promise((resolve, reject) => {
-            const tx = this.db.transaction('messages', 'readonly');
+        const records = await this.withTransaction('messages', 'readonly', (tx, resolve, reject) => {
             const store = tx.objectStore('messages');
             const index = store.index('peer_timestamp');
-            const range = IDBKeyRange.bound([peer, 0], [peer, before], false, true);
+            const boundary = typeof before === 'object' ? before : null;
+            const range = IDBKeyRange.bound([peer, 0], [peer, boundary?.timestamp ?? before], false, !boundary);
             const results = [];
 
             const req = index.openCursor(range, 'prev');
@@ -123,10 +219,14 @@ class StorageService {
                     resolve(results.reverse()); // chronological order for display
                     return;
                 }
-                results.push(cursor.value);
+                // Equal timestamps are ordered by IndexedDB primary key.
+                if (!boundary || cursor.key[1] !== boundary.timestamp || cursor.primaryKey < boundary.id) {
+                    results.push(cursor.value);
+                }
                 cursor.continue();
             };
             req.onerror = () => reject(req.error);
+            tx.onabort = () => reject(tx.error || req.error || new Error('IndexedDB transaction aborted'));
         });
 
         if (!atRestKey) return records;
@@ -136,7 +236,7 @@ class StorageService {
             if (!record.encrypted) return record; // legacy unencrypted
             try {
                 const data = await decryptAtRest(atRestKey, record.encrypted);
-                return { ...data, peer: record.peer, timestamp: record.timestamp, msgId: record.msgId, id: record.id };
+                return { ...data, peer: record.peer, timestamp: record.timestamp, msgId: record.msgId, orderId: record.orderId, id: record.id };
             } catch {
                 console.error('[Storage] Failed to decrypt message id:', record.id);
                 return null;
@@ -175,40 +275,79 @@ class StorageService {
         console.log('[Storage] Migration complete');
     }
 
-    async clearSession() {
-        console.log('[Storage] Clearing session...');
-        await this.runTransaction('messages', 'readwrite', store => store.clear());
+    async getLatestMessageByPeer(peer) {
+        return this.withTransaction('messages', 'readonly', (tx, resolve, reject) => {
+            const store = tx.objectStore('messages');
+            const index = store.index('peer_timestamp');
+            const range = IDBKeyRange.bound([peer, 0], [peer, Date.now() + 1e12], false, true);
 
-        return new Promise((resolve, reject) => {
-            const tx = this.db.transaction('config', 'readwrite');
-            const store = tx.objectStore('config');
-            const request = store.openCursor();
-
-            request.onsuccess = event => {
-                const cursor = event.target.result;
-                if (cursor) {
-                    const key = cursor.key;
-                    if (!key.startsWith('keys_') && !key.startsWith('atRestSalt_') &&
-                        !key.startsWith(`${PEER_KEY_PINS_KEY}_`) &&
-                        key !== 'atRestSalt' && key !== PEER_KEY_PINS_KEY) {
-                        cursor.delete();
-                    }
-                    cursor.continue();
-                }
+            const req = index.openCursor(range, 'prev');
+            req.onsuccess = e => {
+                const cursor = e.target.result;
+                resolve(cursor ? cursor.value : null);
             };
-
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
+            req.onerror = () => reject(req.error);
+            tx.onabort = () => reject(tx.error || req.error || new Error('IndexedDB transaction aborted'));
         });
     }
 
-    runTransaction(storeName, mode, op) {
+    async clearSession() {
+        this.signingOut = true;
+        this._resetConnection();
+        // Delete all aliases, including legacy keys, salts, pins and messages.
+        // IndexedDB waits for transactions already in progress before deleting.
         return new Promise((resolve, reject) => {
-            const tx = this.db.transaction(storeName, mode);
+            const request = indexedDB.deleteDatabase(DB_NAME);
+            request.onsuccess = () => resolve();
+            request.onerror = () => reject(request.error);
+            request.onblocked = () => {
+                window.alert('Close any other SilentChat tabs to finish deleting local data.');
+            };
+        });
+    }
+
+    async withTransaction(storeName, mode, executor) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const database = await this.init();
+            try {
+                return await new Promise((resolve, reject) => {
+                    let tx;
+                    try {
+                        tx = database.transaction(storeName, mode);
+                    } catch (err) {
+                        reject(err);
+                        return;
+                    }
+                    executor(tx, resolve, reject);
+                });
+            } catch (err) {
+                if (attempt === 0 && StorageService._isClosingError(err)) {
+                    console.warn('[Storage] Reopening IndexedDB after closing-connection error:', err?.message || err);
+                    this._resetConnection();
+                    continue;
+                }
+                throw err;
+            }
+        }
+    }
+
+    runTransaction(storeName, mode, op) {
+        return this.withTransaction(storeName, mode, (tx, resolve, reject) => {
             const store = tx.objectStore(storeName);
             const request = op(store);
-            request.onsuccess = () => resolve(request.result);
+            let result;
+            let hasResult = false;
+            request.onsuccess = () => {
+                result = request.result;
+                hasResult = true;
+                if (mode === 'readonly') {
+                    resolve(result);
+                }
+            };
             request.onerror = () => reject(request.error);
+            tx.oncomplete = () => resolve(hasResult ? result : undefined);
+            tx.onerror = () => reject(tx.error || request.error);
+            tx.onabort = () => reject(tx.error || request.error || new Error('IndexedDB transaction aborted'));
         });
     }
 }
@@ -222,7 +361,7 @@ export async function decryptStoredMessages(records, atRestKey) {
         if (!record.encrypted) return record; // legacy unencrypted
         try {
             const data = await decryptAtRest(atRestKey, record.encrypted);
-            return { ...data, peer: record.peer, timestamp: record.timestamp, msgId: record.msgId, id: record.id };
+            return { ...data, peer: record.peer, timestamp: record.timestamp, msgId: record.msgId, orderId: record.orderId, id: record.id };
         } catch {
             console.error('[Storage] Failed to decrypt message id:', record.id);
             return null;
@@ -242,27 +381,21 @@ function peerPinsConfigKey(alias) {
 }
 
 async function readPeerKeyPins(atRestKey, alias = null) {
-    const key = peerPinsConfigKey(alias);
-    let stored = await db.getConfig(key);
-    if (!stored && alias) {
-        // Legacy fallback only if unscoped pins are unencrypted or decryptable with this key
-        const legacy = await db.getConfig(PEER_KEY_PINS_KEY);
-        if (legacy) {
-            if (!legacy.encrypted) return legacy;
-            if (atRestKey) {
-                try {
-                    return await decryptAtRest(atRestKey, legacy.encrypted);
-                } catch {
-                    return {};
-                }
-            }
-        }
-    }
+    const scoped = await db.getConfig(peerPinsConfigKey(alias));
+    // Legacy unscoped records may belong to a prior identity. An unreadable
+    // record still needs explicit recovery, never a silent first-use reset.
+    const stored = scoped ?? (alias ? await db.getConfig(PEER_KEY_PINS_KEY) : null);
     if (!stored) return {};
 
     if (!stored.encrypted) return stored;
     if (!atRestKey) throw new Error('Unlock peer key pins before messaging');
-    return decryptAtRest(atRestKey, stored.encrypted);
+    try {
+        return await decryptAtRest(atRestKey, stored.encrypted);
+    } catch (cause) {
+        const error = new Error('Cannot unlock saved contact fingerprints on this device.', { cause });
+        error.code = 'PIN_STORE_LOCKED';
+        throw error;
+    }
 }
 
 async function writePeerKeyPins(pins, atRestKey, alias = null) {
@@ -273,6 +406,22 @@ async function writePeerKeyPins(pins, atRestKey, alias = null) {
         return;
     }
     await db.setConfig(key, pins);
+}
+
+// Only after explicit confirmation. Never reset a readable pin set (including
+// a real fingerprint mismatch), or one belonging to a newer session.
+export async function resetUnreadablePins(alias, atRestKey, keyPair) {
+    await navigator.locks.request(`silentchat-peer-key-pins-${alias}`, async () => {
+        const identity = await db.getConfig(`keys_${alias}`);
+        const saved = await decryptAtRest(atRestKey, identity.encrypted);
+        if (saved.alias !== alias || saved.secret !== keyPair.secret) throw new Error('Identity changed');
+        try {
+            await readPeerKeyPins(atRestKey, alias);
+        } catch (error) {
+            if (error.code !== 'PIN_STORE_LOCKED') throw error;
+            await writePeerKeyPins({}, atRestKey, alias);
+        }
+    });
 }
 
 export async function getPinnedPeerKeyFingerprint(peer, atRestKey, alias = null) {
@@ -304,7 +453,7 @@ export async function pinPeerKeyFingerprint(peer, fingerprint, atRestKey, alias 
 // Identity Keys (libsilent v2)
 // ========================================
 
-export async function saveKeys(alias, keyPair, atRestKey) {
+export async function saveKeys(alias, keyPair, atRestKey, salt) {
     if (!keyPair || !alias) return;
     if (!atRestKey) {
         throw new Error('Refusing to persist identity keys without at-rest encryption');
@@ -314,7 +463,14 @@ export async function saveKeys(alias, keyPair, atRestKey) {
     }
 
     const encrypted = await encryptAtRest(atRestKey, { alias, secret: keyPair.secret });
-    await db.setConfig(`keys_${alias}`, { encrypted });
+    await db.withTransaction('config', 'readwrite', (tx, resolve, reject) => {
+        const store = tx.objectStore('config');
+        store.put({ key: `keys_${alias}`, value: { encrypted } });
+        store.put({ key: `atRestSalt_${alias}`, value: salt });
+        store.put({ key: 'alias', value: alias });
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+    });
     console.log('[Storage] Saved encrypted keys for:', alias);
 }
 
@@ -382,7 +538,44 @@ async function decryptConfig(key, atRestKey, fallback = null) {
     return stored; // legacy plaintext
 }
 
-export async function loadState(atRestKey) {
+// Correct old arrival/device times before the timestamp index is paged. Leave
+// unmatched local rows and failed drafts alone. This never decrypts file bodies.
+async function repairMessageTimes(records, token, lookup) {
+    const legacy = records.filter(row => row.orderId === undefined && !row.failed && (row.msgId || row.clientMsgId));
+    if (!legacy.length) return;
+    const signal = AbortSignal.timeout(3000);
+    for (let i = 0; i < legacy.length; i += 250) {
+        const batch = legacy.slice(i, i + 250);
+        const times = await lookup(batch, token, signal);
+        const received = new Map();
+        const sent = new Map();
+        for (const time of times) {
+            if (time.clientMsgId) sent.set(JSON.stringify([time.peer, time.clientMsgId]), time);
+            else received.set(time.id, time);
+        }
+        await db.withTransaction('messages', 'readwrite', (tx, resolve, reject) => {
+            const store = tx.objectStore('messages');
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error);
+            for (const row of batch) {
+                const time = sent.get(JSON.stringify([row.peer, row.clientMsgId])) ?? received.get(row.msgId);
+                const timestamp = Date.parse(time?.serverTimestamp);
+                const matched = Number.isFinite(timestamp) && (time.peer === row.peer || time.type === 'SELF_SYNC');
+                const req = store.get(row.id);
+                req.onsuccess = () => {
+                    const current = req.result;
+                    if (!current || current.orderId !== undefined || current.failed) return;
+                    // null records that a legacy row has no matching receipt.
+                    current.orderId = matched ? time.id : null;
+                    if (matched) current.timestamp = timestamp;
+                    store.put(current);
+                };
+            }
+        });
+    }
+}
+
+export async function loadState(atRestKey, lookupTimes) {
     await db.init();
 
     const alias = await db.getConfig('alias');
@@ -391,11 +584,23 @@ export async function loadState(atRestKey) {
     try {
         const token = await decryptConfig('token', atRestKey, null);
         const lastMessageId = await db.getConfig('lastMessageId') || 0;
+        const unreadPeers = new Set(await decryptConfig('unreadPeers', atRestKey, []));
         const seenSigsArr = await decryptConfig('seenSignatures', atRestKey, []);
-        const seenSignatures = new Set(seenSigsArr);
-
-        // Load only peer list (keys from DB) but NOT their messages — decrypt on demand per peer
         const allRecords = await db.getAllMessages();
+        if (token && lookupTimes) {
+            // Offline users can still unlock. Unfinished batches retry on next unlock.
+            await repairMessageTimes(allRecords, token, lookupTimes)
+                .catch(error => console.warn('[Storage] Deferring timestamp repair:', error));
+        }
+        const seenSignatures = new Set();
+        if (allRecords.length) {
+            for (const sig of seenSigsArr) {
+                if (typeof sig !== 'string') continue;
+                seenSignatures.add(sig.startsWith('sha256:') ? sig : await signatureKey(sig));
+            }
+        }
+
+        // Leave message bodies encrypted until the peer is opened.
         const peers = [...new Set(allRecords.map(r => r.peer))];
         const messages = {};
         const peerLastMessage = {};
@@ -403,19 +608,7 @@ export async function loadState(atRestKey) {
         for (const peer of peers) {
             messages[peer] = []; // empty placeholder for each peer
             // Get the latest message per peer (without decrypting) to use for sidebar sorting
-            const latestRecord = await new Promise((resolve, reject) => {
-                const tx = db.db.transaction('messages', 'readonly');
-                const store = tx.objectStore('messages');
-                const index = store.index('peer_timestamp');
-                const range = IDBKeyRange.bound([peer, 0], [peer, Date.now() + 1e12], false, true);
-                
-                const req = index.openCursor(range, 'prev');
-                req.onsuccess = e => {
-                    const cursor = e.target.result;
-                    resolve(cursor ? cursor.value : null);
-                };
-                req.onerror = () => reject(req.error);
-            });
+            const latestRecord = await db.getLatestMessageByPeer(peer);
             if (latestRecord) {
                 // Store encrypted message (or plaintext if unencrypted) for preview
                 peerLastMessage[peer] = latestRecord.encrypted 
@@ -424,7 +617,7 @@ export async function loadState(atRestKey) {
             }
         }
 
-        return { alias, token, lastMessageId, seenSignatures, messages, peerLastMessage };
+        return { alias, token, lastMessageId: allRecords.length ? lastMessageId : 0, seenSignatures, unreadPeers, messages, peerLastMessage };
     } catch (e) {
         if (e.message?.includes('decryption') || e.name === 'OperationError') {
             throw new Error('WRONG_PASSPHRASE');
@@ -436,7 +629,7 @@ export async function loadState(atRestKey) {
 export async function saveState(state, atRestKey) {
     if (state.alias) await db.setConfig('alias', state.alias);
     if (state.token) await encryptConfig('token', state.token, atRestKey);
-    await encryptConfig('seenSignatures', Array.from(state.seenSignatures), atRestKey);
-    await db.setConfig('lastMessageId', state.lastMessageId || 0);
+    await encryptConfig('unreadPeers', [...state.unreadPeers], atRestKey);
+    await encryptConfig('seenSignatures', [...state.seenSignatures], atRestKey);
     if (state.currentPeer) await encryptConfig('currentPeer', state.currentPeer, atRestKey);
 }

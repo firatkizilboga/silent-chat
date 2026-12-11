@@ -207,7 +207,38 @@ input, textarea {
 /* ========================================
    Chat Screen
 ======================================== */
+.pin-warning {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+    padding: var(--space-sm) var(--space-md);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: var(--font-size-sm);
+    text-align: center;
+    overflow-wrap: anywhere;
+}
+
+.pin-warning button {
+    padding: var(--space-sm) var(--space-md);
+}
+
+.chat-layout {
+    position: relative;
+    min-height: 0;
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+}
+
 .chat-screen {
+    flex-direction: column;
+    position: fixed;
+    top: 0;
+    left: 0;
+    overflow: hidden;
     display: flex;
     height: 100%;
     height: 100dvh;
@@ -216,6 +247,7 @@ input, textarea {
 }
 
 .chat-main {
+    min-height: 0;
     flex: 1;
     display: flex;
     flex-direction: column;
@@ -223,6 +255,7 @@ input, textarea {
 }
 
 .chat-header {
+    flex: none;
     display: flex;
     align-items: center;
     gap: var(--space-md);
@@ -800,6 +833,9 @@ input, textarea {
 }
 
 .footer-user {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: var(--font-size-sm);
     color: var(--text-muted);
 }
@@ -838,6 +874,12 @@ input, textarea {
     color: var(--text-primary);
 }
 
+.footer-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-xs);
+}
+
 .export-identity-btn {
     background: none;
     border: none;
@@ -850,9 +892,13 @@ input, textarea {
     transition: var(--transition-fast);
 }
 
-.export-identity-btn:hover {
+.export-identity-btn:hover:not(:disabled) {
     color: var(--text-primary);
     background: rgba(255, 255, 255, 0.08);
+}
+
+.push-toggle-btn.active {
+    color: var(--accent-primary);
 }
 
 .icon-btn.attach-btn,
@@ -938,10 +984,19 @@ input, textarea {
 ======================================== */
 .messages-container {
     flex: 1;
+    min-height: 0;
+    overscroll-behavior: contain;
     overflow-y: auto;
     padding: var(--space-lg) var(--space-md);
     display: flex;
     flex-direction: column;
+}
+
+.message-stack {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    margin-top: auto;
     gap: var(--space-md);
 }
 
@@ -1076,6 +1131,7 @@ input, textarea {
    Input Area
 ======================================== */
 .input-area {
+    flex: none;
     padding: var(--space-md) var(--space-lg) var(--space-xl);
     padding-bottom: calc(var(--space-xl) + env(safe-area-inset-bottom));
     background: var(--bg-secondary);
@@ -1089,6 +1145,8 @@ input, textarea {
 }
 
 .message-form input {
+    min-width: 0;
+    font-size: max(16px, 1rem);
     flex: 1;
     height: 48px;
     padding: 0 var(--space-md);
@@ -1168,16 +1226,56 @@ input, textarea {
 }
 
 /* File attachment display in messages */
-.message-attachment {
+.delivery-status {
+    display: block;
+    font-size: var(--font-size-xs);
     margin-top: var(--space-xs);
+    color: inherit;
+}
+
+button.delivery-status {
+    background: transparent;
+    border: 0;
+    padding: var(--space-xs) 0;
+    color: var(--accent-error);
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.message-attachment {
     max-width: 100%;
 }
 
+.message-bubble:has(.download-link) {
+    position: relative;
+}
+
+.message-bubble:has(.image-attachment) {
+    padding: 0;
+    overflow: hidden;
+    min-width: 104px;
+    max-width: min(100%, 380px);
+}
+
 .message-attachment img {
-    max-width: 100%;
-    max-height: 300px;
-    border-radius: var(--radius-md);
+    width: 100%;
     display: block;
+    border-radius: 0;
+}
+
+.message-bubble:has(.download-link) .message-time {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    margin: 0;
+    height: 36px;
+    padding-left: 44px;
+    color: inherit;
+    opacity: 0.7;
+}
+
+.image-attachment + .message-time {
+    padding-right: var(--space-md);
 }
 
 .message-attachment video {
@@ -1218,19 +1316,33 @@ input, textarea {
     color: var(--text-muted);
 }
 
-.message-attachment .download-link {
-    display: block;
-    margin-top: var(--space-xs);
-    font-size: var(--font-size-xs);
-    color: var(--accent-primary);
-    text-decoration: none;
-    opacity: 0.8;
-    transition: var(--transition-fast);
+.message-attachment button {
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+    max-width: 100%;
 }
 
-.message-attachment .download-link:hover {
-    opacity: 1;
-    text-decoration: underline;
+.message-attachment .download-link {
+    z-index: 1;
+    position: absolute;
+    bottom: var(--space-sm);
+    left: var(--space-md);
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border-radius: var(--radius-full);
+    color: inherit;
+}
+
+.image-attachment .download-link {
+    bottom: 0;
+    left: var(--space-xs);
+}
+
+.download-link:is(:hover, :focus-visible) {
+    background: color-mix(in srgb, currentColor 12%, transparent);
 }
 
 .message-attachment .file-download {
@@ -1239,17 +1351,45 @@ input, textarea {
     display: block;
 }
 
+.download-warning {
+    margin: auto;
+    width: min(390px, calc(100% - 32px));
+    padding: var(--space-lg);
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+}
+
+.download-warning::backdrop {
+    background: rgba(0, 0, 0, 0.75);
+}
+
+.download-warning h2 {
+    font-size: var(--font-size-lg);
+}
+
+.download-warning p {
+    margin: var(--space-sm) 0 var(--space-lg);
+    color: #ccc;
+}
+
+.download-warning > div {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+}
+
+.download-warning .btn {
+    flex: auto;
+    min-height: 44px;
+    padding: var(--space-sm) var(--space-md);
+    font-size: var(--font-size-sm);
+    text-decoration: none;
+}
+
 .message-attachment .file-download:hover .file-info {
     background: rgba(255, 255, 255, 0.1);
-}
-
-.message-attachment .download-icon {
-    font-size: 1rem;
-    opacity: 0.7;
-}
-
-.message-attachment .file-download:hover .download-icon {
-    opacity: 1;
 }
 
 /* ========================================
@@ -1333,7 +1473,7 @@ input, textarea {
 ======================================== */
 @media (max-width: 768px) {
     .sidebar {
-        position: fixed;
+        position: absolute;
         top: 0;
         left: 0;
         z-index: 100;

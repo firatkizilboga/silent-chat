@@ -1,3 +1,4 @@
+import { mergeMessages } from '../lib/messages.js';
 import { identity, releaseIdentity, releaseAllIdentities } from '../lib/silent.js';
 /**
  * SilentChat - App Context
@@ -6,8 +7,10 @@ import { identity, releaseIdentity, releaseAllIdentities } from '../lib/silent.j
 /* eslint-disable react-refresh/only-export-components */
 
 import { createContext, useContext, useReducer, useEffect, useLayoutEffect, useRef } from 'react';
-import { loadState, saveState as persistState, db, loadKeys, saveKeys, loadPeerMessages } from '../lib/storage.js';
-import { registerAndLogin, refreshToken, pollMessages, connectWebSocket, sendWebSocketPing, sendWebSocketCommand, handleIncomingMessage } from '../lib/api.js';
+import { loadState, saveState as persistState, db, loadKeys, saveKeys, loadPeerMessages, resetUnreadablePins } from '../lib/storage.js';
+import { registerAndLogin, refreshToken, fetchMessageTimes, pollMessages, connectWebSocket, sendWebSocketPing, sendWebSocketCommand, handleIncomingMessage } from '../lib/api.js';
+import { disablePushNotifications, enablePushNotifications, syncExistingPushSubscription } from '../lib/push.js';
+import { clearLocalMedia } from '../lib/mediaSw.js';
 import { generateSalt, deriveAtRestKey } from '../lib/crypto.js';
 
 export const AppContext = createContext(null);
@@ -28,6 +31,7 @@ const initialState = {
 
     // Peers
     peerPublicKeys: {},
+    pinError: null,
 
     // UI
     currentPeer: null,
@@ -44,35 +48,10 @@ const initialState = {
     isLoading: true,
     isWsConnected: false,
     onlineStatus: {}, // { alias: 'ONLINE' | 'OFFLINE' }
+    pushStatus: 'unsubscribed', // 'unsubscribed' | 'subscribed' | 'denied' | 'ios-install-required' | 'unsupported' | 'busy'
     loginStatus: '',
     loginError: null
 };
-
-function getMessageKey(message) {
-    if (message?.msgId !== undefined && message?.msgId !== null) return `msg:${message.msgId}`;
-    if (message?.id !== undefined && message?.id !== null) return `id:${message.id}`;
-    if (message?.clientMsgId) return `client:${message.clientMsgId}`;
-
-    const attachmentKey = message?.attachment ? JSON.stringify(message.attachment) : '';
-    return [
-        message?.peer || '',
-        message?.sender || '',
-        message?.timestamp || 0,
-        message?.text || '',
-        attachmentKey
-    ].join('|');
-}
-
-function mergePeerMessages(existingMessages = [], incomingMessages = []) {
-    const merged = new Map();
-    for (const message of existingMessages) {
-        merged.set(getMessageKey(message), message);
-    }
-    for (const message of incomingMessages) {
-        merged.set(getMessageKey(message), message);
-    }
-    return [...merged.values()].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-}
 
 function appReducer(state, action) {
     switch (action.type) {
@@ -133,53 +112,41 @@ function appReducer(state, action) {
             return { ...state, loginError: action.error, loginStatus: '', isLoading: false };
 
         case 'LOGOUT':
-            return { ...initialState, isLoading: false };
+            return initialState;
 
-        case 'SELECT_PEER':
-            return { ...state, currentPeer: action.peer };
+        case 'PIN_STORE_LOCKED':
+            if (action.key !== state.atRestKey) return state;
+            return { ...state, peerPublicKeys: {}, pinError: action.error, isWsConnected: false };
+
+        case 'PINS_RECOVERED':
+            return { ...state, pinError: null };
+
+        case 'SELECT_PEER': {
+            const unreadPeers = new Set(state.unreadPeers);
+            unreadPeers.delete(action.peer);
+            return { ...state, currentPeer: action.peer, unreadPeers, loadingMessagesPeer: null };
+        }
 
         case 'SET_LOADING_MESSAGES_PEER':
             return { ...state, loadingMessagesPeer: action.peer };
 
-        case 'SET_PEER_MESSAGES': {
-            const messages = mergePeerMessages([], action.messages);
+        case 'HISTORY_PAGE': {
+            const { peer, records } = action;
+            const page = records.slice(-PAGE_SIZE);
+            const first = page[0];
+            const messages = mergeMessages(page, state.messages[peer] || []);
+            const meta = {
+                hasMore: records.length > PAGE_SIZE,
+                before: first && { timestamp: first.timestamp, id: first.id }
+            };
             return {
                 ...state,
-                messages: {
-                    ...state.messages,
-                    [action.peer]: messages
-                },
-                peerLastMessage: {
-                    ...state.peerLastMessage,
-                    [action.peer]: messages[messages.length - 1] || state.peerLastMessage[action.peer]
-                },
-                loadingMessagesPeer: state.loadingMessagesPeer === action.peer ? null : state.loadingMessagesPeer
+                messages: { ...state.messages, [peer]: messages },
+                peerLastMessage: { ...state.peerLastMessage, [peer]: messages.at(-1) },
+                peerHistoryMeta: { ...state.peerHistoryMeta, [peer]: meta },
+                loadingMessagesPeer: state.loadingMessagesPeer === peer ? null : state.loadingMessagesPeer
             };
         }
-
-        case 'SET_PEER_HISTORY_META':
-            return {
-                ...state,
-                peerHistoryMeta: {
-                    ...state.peerHistoryMeta,
-                    [action.peer]: {
-                        hasMore: action.hasMore,
-                        oldestTimestamp: action.oldestTimestamp
-                    }
-                }
-            };
-
-        case 'MARK_PEER_UNREAD':
-            return {
-                ...state,
-                unreadPeers: new Set([...state.unreadPeers, action.peer])
-            };
-
-        case 'MARK_PEER_READ':
-            return {
-                ...state,
-                unreadPeers: new Set([...state.unreadPeers].filter(p => p !== action.peer))
-            };
 
         case 'INIT_PEER':
             if (state.messages[action.peer]) return state;
@@ -189,22 +156,15 @@ function appReducer(state, action) {
             };
 
         case 'ADD_MESSAGE': {
-            const peerMsgs = state.messages[action.peer] || [];
-            if (action.message.msgId && peerMsgs.some(m => m.msgId === action.message.msgId)) {
-                return state;
-            }
-            if (action.message.clientMsgId && peerMsgs.some(m => m.clientMsgId === action.message.clientMsgId)) {
-                return state;
-            }
-            // Mark peer as unread if it's not the currently selected peer
-            const unreadUpdate = state.currentPeer !== action.peer
-                ? new Set([...state.unreadPeers, action.peer])
-                : state.unreadPeers;
+            const { peer, message } = action;
+            const messages = mergeMessages(state.messages[peer], [message]);
             return {
                 ...state,
-                messages: { ...state.messages, [action.peer]: [...peerMsgs, action.message] },
-                peerLastMessage: { ...state.peerLastMessage, [action.peer]: action.message },
-                unreadPeers: unreadUpdate
+                messages: { ...state.messages, [peer]: messages },
+                peerLastMessage: { ...state.peerLastMessage, [peer]: messages.at(-1) },
+                unreadPeers: state.currentPeer !== peer && message.sender !== 'Me'
+                    ? new Set([...state.unreadPeers, peer])
+                    : state.unreadPeers
             };
         }
 
@@ -220,6 +180,9 @@ function appReducer(state, action) {
         case 'SET_LAST_MESSAGE_ID':
             return { ...state, lastMessageId: action.id };
 
+        case 'SET_PUSH_STATUS':
+            return { ...state, pushStatus: action.status };
+
         default:
             return state;
     }
@@ -231,136 +194,54 @@ export function AppProvider({ children }) {
     const loadingPeerRef = useRef(null);
     const wsRef = useRef(null);
 
-    useEffect(() => { stateRef.current = state; }, [state]);
+    useLayoutEffect(() => { stateRef.current = state; }, [state]);
 
-    // Persist state on changes
+    // Serialize encrypted snapshots so a slower earlier write cannot restore
+    // stale unread indicators. Only the ordered poller writes lastMessageId.
+    const saveQueue = useRef(Promise.resolve());
+    const { alias, token, seenSignatures, unreadPeers, currentPeer, isLoggedIn, atRestKey } = state;
     useEffect(() => {
-        if (state.isLoggedIn && state.alias && state.atRestKey) {
-            persistState(
-                {
-                    alias: state.alias,
-                    token: state.token,
-                    seenSignatures: state.seenSignatures,
-                    lastMessageId: state.lastMessageId,
-                    currentPeer: state.currentPeer
-                },
-                state.atRestKey
-            );
-        }
-    }, [state.messages, state.alias, state.token, state.seenSignatures, state.lastMessageId, state.currentPeer, state.isLoggedIn, state.atRestKey]);
+        if (!isLoggedIn || !alias || !atRestKey) return;
+        saveQueue.current = saveQueue.current
+            .then(() => persistState({ alias, token, seenSignatures, unreadPeers, currentPeer }, atRestKey))
+            .catch(error => console.error('[Storage] Failed to save state:', error));
+    }, [alias, token, seenSignatures, unreadPeers, currentPeer, isLoggedIn, atRestKey]);
 
+    // Live messages can populate a peer before the first history read.
+    // Only a completed page establishes that history has been loaded.
+    const historyLoaded = !!state.peerHistoryMeta[currentPeer];
     useLayoutEffect(() => {
-        if (!state.isLoggedIn || !state.atRestKey || !state.currentPeer) {
-            loadingPeerRef.current = null;
-            dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer: null });
-            return;
-        }
-
-        const peer = state.currentPeer;
-        const peerMessages = state.messages[peer] || [];
-        
-        // Mark peer as read when selected
-        dispatch({ type: 'MARK_PEER_READ', peer });
-        
-        // Skip if already loading this peer
-        if (loadingPeerRef.current === peer) {
-            return;
-        }
-        
-        // Skip if messages already decrypted (no encrypted placeholders and not empty, or just loaded)
-        const hasEncrypted = peerMessages.some(message => message.encrypted);
-        const isNewPeer = peerMessages.length === 0;
-        if (!hasEncrypted && !isNewPeer) {
-            loadingPeerRef.current = null;
-            dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer: null });
-            return;
-        }
-
+        if (!isLoggedIn || !atRestKey || !currentPeer || historyLoaded) return;
         let cancelled = false;
-        loadingPeerRef.current = peer;
-        dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer });
-
-        (async () => {
-            try {
-                const decryptedMessages = await loadPeerMessages(peer, state.atRestKey, { limit: PAGE_SIZE + 1 });
+        dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer: currentPeer });
+        loadPeerMessages(currentPeer, atRestKey, { limit: PAGE_SIZE + 1 })
+            .then(records => {
+                if (!cancelled) dispatch({ type: 'HISTORY_PAGE', peer: currentPeer, records });
+            })
+            .catch(error => {
                 if (cancelled) return;
-                const hasMore = decryptedMessages.length > PAGE_SIZE;
-                const pageMessages = hasMore ? decryptedMessages.slice(1) : decryptedMessages;
-                const latestMessages = (stateRef.current.messages[peer] || []).filter(message => !message.encrypted);
-                const merged = mergePeerMessages(latestMessages, pageMessages);
-                
-                // Keep loading animation visible for at least 400ms for UX feedback
-                await new Promise(resolve => setTimeout(resolve, 400));
-                
-                if (cancelled) return;
-                
-                dispatch({
-                    type: 'SET_PEER_MESSAGES',
-                    peer,
-                    messages: merged
-                });
-                dispatch({
-                    type: 'SET_PEER_HISTORY_META',
-                    peer,
-                    hasMore,
-                    oldestTimestamp: merged[0]?.timestamp || null
-                });
-            } catch (e) {
-                if (!cancelled) {
-                    console.error('[Storage] Failed to load peer messages:', e);
-                    dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer: null });
-                }
-            } finally {
-                if (!cancelled && loadingPeerRef.current === peer) {
-                    loadingPeerRef.current = null;
-                }
-            }
-        })();
-
-        return () => {
-            cancelled = true;
-            if (loadingPeerRef.current === peer) {
-                loadingPeerRef.current = null;
-            }
-        };
-    }, [state.currentPeer, state.atRestKey, state.isLoggedIn, state.messages]);
+                console.error('[Storage] Failed to load history:', error);
+                dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer: null });
+            });
+        return () => { cancelled = true; };
+    }, [currentPeer, atRestKey, isLoggedIn, historyLoaded]);
 
     const loadOlderMessages = async (peer) => {
-        if (!peer || loadingPeerRef.current === peer) return;
-
-        const meta = stateRef.current.peerHistoryMeta?.[peer];
-        if (!meta?.hasMore || !meta.oldestTimestamp || !stateRef.current.atRestKey) return;
-
+        const meta = state.peerHistoryMeta[peer];
+        if (!meta?.hasMore || !atRestKey || loadingPeerRef.current === peer) return;
         loadingPeerRef.current = peer;
         dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer });
-
         try {
-            const decryptedMessages = await loadPeerMessages(peer, stateRef.current.atRestKey, {
+            const records = await loadPeerMessages(peer, atRestKey, {
                 limit: PAGE_SIZE + 1,
-                before: meta.oldestTimestamp
+                before: meta.before
             });
-            const hasMore = decryptedMessages.length > PAGE_SIZE;
-            const pageMessages = hasMore ? decryptedMessages.slice(1) : decryptedMessages;
-            const currentMessages = (stateRef.current.messages[peer] || []).filter(message => !message.encrypted);
-            const merged = mergePeerMessages(pageMessages, currentMessages);
-
-            // Keep loading animation visible for at least 400ms for UX feedback
-            await new Promise(resolve => setTimeout(resolve, 400));
-
-            dispatch({ type: 'SET_PEER_MESSAGES', peer, messages: merged });
-            dispatch({
-                type: 'SET_PEER_HISTORY_META',
-                peer,
-                hasMore,
-                oldestTimestamp: merged[0]?.timestamp || null
-            });
-        } catch (e) {
-            console.error('[Storage] Failed to load older peer messages:', e);
-            dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer: null });
+            if (stateRef.current.atRestKey === atRestKey) dispatch({ type: 'HISTORY_PAGE', peer, records });
+        } catch (error) {
+            console.error('[Storage] Failed to load older messages:', error);
+            if (stateRef.current.currentPeer === peer) dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer: null });
         } finally {
-            if (loadingPeerRef.current === peer) {
-                loadingPeerRef.current = null;
-            }
+            if (loadingPeerRef.current === peer) loadingPeerRef.current = null;
         }
     };
 
@@ -409,7 +290,7 @@ export function AppProvider({ children }) {
             const salt = await db.getSalt(pendingAlias);
             if (!salt) throw new Error('No encryption salt found — data may be corrupted.');
             const key = await deriveAtRestKey(passphrase, salt);
-            const savedState = await loadState(key);
+            const savedState = await loadState(key, fetchMessageTimes);
             if (!savedState) throw new Error('No saved state found.');
             const loadedKeys = await loadKeys(savedState.alias, key);
             if (!loadedKeys) throw new Error('Could not load encryption keys.');
@@ -436,13 +317,14 @@ export function AppProvider({ children }) {
         dispatch({ type: 'LOGIN_STATUS', status: 'Encrypting your data...' });
         try {
             const alias = stateRef.current.alias;
-            const salt = generateSalt();
-            await db.setSalt(salt, alias);
+            // Reimporting an identity from older versions may leave pins
+            // encrypted under the previous salt. Preserve it for that alias.
+            const salt = await db.getConfig(`atRestSalt_${alias}`) || generateSalt();
             const key = await deriveAtRestKey(passphrase, salt);
             // Migrate any existing plaintext data
             await db.migrateToEncrypted(key);
             // Save identity keys encrypted
-            await saveKeys(alias, stateRef.current.keyPair, key);
+            await saveKeys(alias, stateRef.current.keyPair, key, salt);
             dispatch({ type: 'SET_AT_REST_KEY', key });
         } catch (e) {
             dispatch({ type: 'LOGIN_ERROR', error: 'Failed to set passphrase: ' + e.message });
@@ -464,11 +346,21 @@ export function AppProvider({ children }) {
             const salt = await db.getSalt(alias);
             if (hasEncrypted && salt) {
                 if (importedIdentity) {
-                    throw new Error(`An encrypted identity for '${alias}' already exists. Unlock or clear it before importing.`);
+                    const overwrite = window.confirm(
+                        `An encrypted identity for '@${alias}' already exists on this device.\n\n` +
+                        'Replace it with the imported identity file?'
+                    );
+                    if (!overwrite) {
+                        await releaseIdentity(importedIdentity.keyPair?.secret).catch(() => {});
+                        dispatch({ type: 'LOGIN_STATUS', status: '' });
+                        return;
+                    }
+                    // Keep the existing identity intact until login and encrypted setup succeed.
+                } else {
+                    await db.setConfig('alias', alias);
+                    dispatch({ type: 'NEEDS_PASSPHRASE', alias });
+                    return;
                 }
-                await db.setConfig('alias', alias);
-                dispatch({ type: 'NEEDS_PASSPHRASE', alias });
-                return;
             }
 
             const { keyPair, publicKeyPem, token } = await registerAndLogin(
@@ -493,144 +385,241 @@ export function AppProvider({ children }) {
         }
     };
 
-    const logout = async () => {
+    const recoverPins = async () => {
+        const { alias, keyPair, atRestKey } = stateRef.current;
+        if (!window.confirm(
+            `Reset saved contact fingerprints for @${alias} on this device?\n\n` +
+            'SilentChat will trust the next public key it receives for each contact. ' +
+            'Verify contacts again before sharing sensitive information. Your identity and messages will stay on this device.'
+        )) return;
         try {
-            await releaseAllIdentities();
-            await db.init();
-            await db.clearSession();
-        } catch (e) {
-            console.error('Logout error:', e);
+            await resetUnreadablePins(alias, atRestKey, keyPair);
+            dispatch({ type: 'PINS_RECOVERED' });
+        } catch {
+            alert('Could not reset contact fingerprints. Reload and unlock your identity again.');
         }
-        localStorage.clear();
-        sessionStorage.clear();
-        dispatch({ type: 'LOGOUT' });
     };
 
-    // Connection effect - WebSocket + Polling fallback
+    const logout = async () => {
+        if (!window.confirm(
+            'Sign out and erase all SilentChat data in this browser?\n\n' +
+            'This deletes local identities for all accounts, messages and contact fingerprints. ' +
+            'You need an identity backup to sign back in. Your passphrase alone cannot restore access.'
+        )) return;
+
+        const session = stateRef.current;
+        dispatch({ type: 'LOGOUT' });
+        try {
+            // Local deletion must also work offline and while the app is locked.
+            const cleared = db.clearSession();
+            await Promise.all([
+                cleared,
+                Promise.allSettled([
+                    disablePushNotifications(session, null, { signingOut: true }),
+                    clearLocalMedia(),
+                    releaseAllIdentities(),
+                ]),
+            ]);
+            // Push preferences are removed by disablePushNotifications.
+            // Leave unrelated storage on the same origin alone.
+            window.location.reload();
+        } catch (error) {
+            console.error('Local data removal failed:', error);
+            alert('SilentChat could not finish deleting local data. Clear site data for this app in your browser.');
+            window.location.reload();
+        }
+    };
+
+    // Sync Web Push subscription state once logged in and unlocked
     useEffect(() => {
-        if (!state.isLoggedIn || !state.keyPair || !state.token || !state.atRestKey) return;
-
-        let isMounted = true;
-        let ws = null;
-        let pingInterval = null;
-        let pollInterval = null;
-        let currentAbort = null;
-        let reconnectTimeout = null;
-
-        const refreshSessionOrLogout = async (scope, loginError = null) => {
-            try {
-                const { alias, keyPair } = stateRef.current;
-                const token = await refreshToken(alias, keyPair);
-                if (!isMounted) return false;
-                dispatch({ type: 'SET_TOKEN', token });
-                return true;
-            } catch (refreshErr) {
-                console.error(`[${scope}] Token refresh failed:`, refreshErr);
-                await logout();
-                if (loginError) {
-                    dispatch({ type: 'LOGIN_ERROR', error: loginError });
+        if (!state.isLoggedIn || !state.token || !state.atRestKey) return;
+        let cancelled = false;
+        syncExistingPushSubscription(stateRef.current, dispatch)
+            .then((status) => {
+                if (!cancelled) {
+                    dispatch({ type: 'SET_PUSH_STATUS', status });
                 }
-                return false;
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [state.isLoggedIn, state.token, state.atRestKey]);
+
+    const togglePushNotifications = async () => {
+        const current = stateRef.current.pushStatus;
+        if (current === 'busy') return;
+
+        if (current === 'ios-install-required') {
+            alert(
+                'To enable push notifications on iPhone/iPad:\n\n' +
+                '1. Tap the Share button in Safari\n' +
+                '2. Tap "Add to Home Screen"\n' +
+                '3. Open SilentChat from your Home Screen and tap the bell icon'
+            );
+            return;
+        }
+
+        if (current === 'denied') {
+            alert('Notifications are blocked for this site. Re-enable them in your browser or device settings.');
+            return;
+        }
+
+        if (current === 'unsupported') {
+            alert('Push notifications are not supported in this browser context (HTTPS or localhost required).');
+            return;
+        }
+
+        dispatch({ type: 'SET_PUSH_STATUS', status: 'busy' });
+        try {
+            if (current === 'subscribed') {
+                const next = await disablePushNotifications(stateRef.current, dispatch);
+                dispatch({ type: 'SET_PUSH_STATUS', status: next });
+            } else {
+                const next = await enablePushNotifications(stateRef.current, dispatch);
+                dispatch({ type: 'SET_PUSH_STATUS', status: next });
+            }
+        } catch (e) {
+            console.error('[Push] Toggle failed:', e);
+            alert(e.message || 'Could not update notification settings.');
+            const fallback = await syncExistingPushSubscription(stateRef.current, dispatch).catch(() => 'unsubscribed');
+            dispatch({ type: 'SET_PUSH_STATUS', status: fallback });
+        }
+    };
+
+    // WebSocket and polling share in-flight deliveries and a single sync loop.
+    useEffect(() => {
+        if (!isLoggedIn || !state.keyPair || !token || !atRestKey || state.pinError) return;
+
+        const controller = new AbortController();
+        const { signal } = controller;
+        const inFlight = new Map();
+        let syncing = false;
+        let syncAgain = false;
+        let syncTimer;
+        let reconnectTimer;
+        let pingTimer;
+        let ws;
+
+        const receive = (msg) => {
+            if (msg.id == null) return handleIncomingMessage(msg, stateRef.current, dispatch, signal);
+            if (!inFlight.has(msg.id)) {
+                const task = handleIncomingMessage(msg, stateRef.current, dispatch, signal)
+                    .finally(() => inFlight.delete(msg.id));
+                inFlight.set(msg.id, task);
+            }
+            return inFlight.get(msg.id);
+        };
+
+        const sync = async () => {
+            if (signal.aborted) return;
+            if (syncing) {
+                syncAgain = true;
+                return;
+            }
+            clearTimeout(syncTimer);
+            syncing = true;
+            let retry = false;
+            try {
+                await pollMessages(stateRef.current, dispatch, signal, receive);
+            } catch (error) {
+                if (signal.aborted || error.code === 'PIN_STORE_LOCKED') return;
+                retry = true;
+                if (error.message === 'AUTH_EXPIRED') {
+                    try {
+                        const renewed = await refreshToken(alias, stateRef.current.keyPair);
+                        if (!signal.aborted) dispatch({ type: 'SET_TOKEN', token: renewed });
+                    } catch (refreshError) {
+                        console.error('[Sync] Could not renew session:', refreshError);
+                    }
+                } else {
+                    console.error('[Sync] Will retry:', error);
+                }
+            } finally {
+                syncing = false;
+                if (!signal.aborted) {
+                    const delay = retry || ws?.readyState !== WebSocket.OPEN ? 3000 : 30000;
+                    syncTimer = setTimeout(sync, syncAgain ? 0 : delay);
+                    syncAgain = false;
+                }
             }
         };
 
-        const startPolling = () => {
-            if (pollInterval) return;
-            console.log('[Conn] Falling back to polling');
-
-            const poll = async () => {
-                if (!isMounted) return;
-                currentAbort = new AbortController();
-                try {
-                    await pollMessages(stateRef.current, dispatch, currentAbort.signal);
-                } catch (e) {
-                    if (e.message === 'AUTH_EXPIRED') {
-                        console.log('[Conn] Session expired, refreshing token...');
-                        stopPolling();
-                        await refreshSessionOrLogout('Conn', 'Session expired. Please sign in again.');
-                    } else if (e.name !== 'AbortError' && isMounted) {
-                        console.error('Poll error:', e);
-                    }
-                }
-            };
-
-            poll();
-            pollInterval = setInterval(poll, 3000);
-        };
-
-        const stopPolling = () => {
-            if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
-            if (currentAbort) { currentAbort.abort(); currentAbort = null; }
-        };
-
-        const startPing = () => {
-            stopPing();
-            pingInterval = setInterval(() => sendWebSocketPing(ws), 30000);
-        };
-
-        const stopPing = () => {
-            if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
+        const closeSocket = () => {
+            clearInterval(pingTimer);
+            clearTimeout(reconnectTimer);
+            if (ws) {
+                ws.onclose = ws.onmessage = ws.onopen = null;
+                ws.close();
+            }
+            wsRef.current = null;
         };
 
         const connect = () => {
-            if (!isMounted) return;
-            ws = connectWebSocket(
-                state.token,
-                (msg) => {
-                    handleIncomingMessage(msg, stateRef.current, dispatch)
-                        .catch((e) => {
-                            if (e?.code === 'KEY_PIN_MISMATCH') {
-                                console.error('[KeyPin] Incoming message blocked:', e.message);
-                                return;
-                            }
-                            console.error('[WS] Message handling failed:', e);
-                        });
-                },
-                () => {},
-                () => {
-                    if (!isMounted) return;
-                    dispatch({ type: 'SET_WS_CONNECTED', connected: false });
-                    wsRef.current = null;
-                    stopPing();
-                    startPolling();
-                    reconnectTimeout = setTimeout(connect, 5000);
-                }
-            );
-            wsRef.current = ws;
-
-            const originalOpen = ws.onopen;
+            closeSocket();
+            dispatch({ type: 'SET_WS_CONNECTED', connected: false });
+            ws = connectWebSocket(token, msg => {
+                receive(msg).catch(error => {
+                    if (signal.aborted || error.code === 'PIN_STORE_LOCKED') return;
+                    console.error('[WS] Delivery failed, requesting sync:', error);
+                    sync();
+                });
+            }, null, () => {
+                clearInterval(pingTimer);
+                wsRef.current = null;
+                dispatch({ type: 'SET_WS_CONNECTED', connected: false });
+                sync();
+                reconnectTimer = setTimeout(connect, 5000);
+            });
             ws.onopen = () => {
-                if (originalOpen) originalOpen();
-                if (!isMounted) return;
-                dispatch({ type: 'SET_WS_CONNECTED', connected: true });
                 wsRef.current = ws;
-                stopPolling();
-                
-                const syncAbort = new AbortController();
-                pollMessages(stateRef.current, dispatch, syncAbort.signal)
-                    .catch(async (e) => {
-                        if (e.message === 'AUTH_EXPIRED' && isMounted) {
-                            console.log('[Sync] Token expired during sync, refreshing...');
-                            await refreshSessionOrLogout('Sync');
-                        } else {
-                            console.error('[Sync] Failed:', e);
-                        }
-                    });
-                startPing();
+                dispatch({ type: 'SET_WS_CONNECTED', connected: true });
+                pingTimer = setInterval(() => sendWebSocketPing(ws), 30000);
+                sync();
             };
         };
 
+        // A suspended phone can report OPEN for a socket that no longer works.
+        const getConnectionKey = () => {
+            const conn = navigator.connection;
+            return conn ? `${conn.type || ''}|${conn.effectiveType || ''}` : '';
+        };
+        let lastConnectionKey = getConnectionKey();
+
+        const resume = (event) => {
+            if (document.hidden) return;
+            if (event?.type === 'pageshow' && !event.persisted &&
+                (ws?.readyState === WebSocket.OPEN || ws?.readyState === WebSocket.CONNECTING)) {
+                return;
+            }
+            if (event?.type === 'change') {
+                const nextKey = getConnectionKey();
+                const typeChanged = nextKey !== lastConnectionKey;
+                lastConnectionKey = nextKey;
+                if (!typeChanged && ws?.readyState === WebSocket.OPEN) {
+                    return;
+                }
+            }
+            connect();
+            sync();
+        };
+        document.addEventListener('visibilitychange', resume);
+        window.addEventListener('pageshow', resume);
+        window.addEventListener('online', resume);
+        navigator.connection?.addEventListener('change', resume);
         connect();
+        sync();
 
         return () => {
-            isMounted = false;
-            if (ws) { ws.onclose = null; ws.close(); }
-            wsRef.current = null;
-            stopPing();
-            stopPolling();
-            if (reconnectTimeout) clearTimeout(reconnectTimeout);
+            controller.abort();
+            clearTimeout(syncTimer);
+            closeSocket();
+            document.removeEventListener('visibilitychange', resume);
+            window.removeEventListener('pageshow', resume);
+            window.removeEventListener('online', resume);
+            navigator.connection?.removeEventListener('change', resume);
         };
-    }, [state.isLoggedIn, state.keyPair, state.token, state.atRestKey]);
+    }, [isLoggedIn, alias, state.keyPair, token, atRestKey, state.pinError]);
 
     // Online status subscription effect
     useEffect(() => {
@@ -653,24 +642,56 @@ export function AppProvider({ children }) {
         const { alias, keyPair } = stateRef.current;
         if (!alias || !keyPair?.secret) return;
         const content = `# SilentChat identity: ${alias}\n${keyPair.secret}\n`;
-        const blob = new Blob([content], { type: 'text/plain' });
+        const fileName = `${alias}-identity.txt`;
+
+        // Prefer native Share Sheet ("Save to Files") on mobile / standalone iOS PWAs where <a download> can silently fail
+        const useMobileShare =
+            typeof window !== 'undefined' &&
+            (Boolean(window.navigator.standalone) ||
+                Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches) ||
+                /iPad|iPhone|iPod|Android/i.test(navigator.userAgent || ''));
+
+        if (useMobileShare && typeof navigator !== 'undefined' && navigator.canShare && typeof File !== 'undefined') {
+            try {
+                const file = new File([content], fileName, { type: 'text/plain' });
+                if (navigator.canShare({ files: [file] })) {
+                    await navigator.share({
+                        title: `SilentChat identity (${alias})`,
+                        files: [file],
+                    });
+                    return;
+                }
+            } catch (err) {
+                if (err?.name === 'AbortError') return;
+                // Fall through to standard anchor download
+            }
+        }
+
+        const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${alias}.pem`;
+        a.download = fileName;
+        a.rel = 'noopener';
+        a.style.display = 'none';
+        document.body.appendChild(a);
         a.click();
-        URL.revokeObjectURL(url);
+        document.body.removeChild(a);
+        // Delay revoking Blob URL so Safari/iOS/Firefox finish reading the download asynchronously
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
     };
 
     const importIdentity = async (fileContent) => {
         dispatch({ type: 'LOGIN_STATUS', status: 'Importing identity...' });
         try {
-            const aliasMatch = fileContent.match(/^# SilentChat identity: (.+)$/m);
-            if (!aliasMatch) throw new Error('Invalid identity file — missing alias comment.');
-            const alias = aliasMatch[1].trim();
+            const normalized = String(fileContent || '').replace(/^\uFEFF/, '').trim();
+            const aliasMatch = normalized.match(/#\s*SilentChat identity:\s*([a-zA-Z0-9._:-]+)/i);
+            if (!aliasMatch) throw new Error('Invalid identity file — missing alias header.');
+            const alias = aliasMatch[1].trim().toLowerCase();
 
-            const seed = fileContent.split(/\r?\n/)[1]?.trim();
-            if (!seed?.startsWith('sc2:')) {
+            const seedMatch = normalized.match(/(sc2:[A-Za-z0-9+/=_-]+)/);
+            const seed = seedMatch?.[1]?.trim();
+            if (!seed) {
                 throw new Error('Unsupported identity file — only post-quantum sc2: identities are supported.');
             }
             const pair = await identity(seed);
@@ -681,7 +702,19 @@ export function AppProvider({ children }) {
         }
     };
 
-    const value = { state, dispatch, login, logout, unlockWithPassphrase, setupPassphrase, exportIdentity, importIdentity, loadOlderMessages };
+    const value = {
+        state,
+        dispatch,
+        login,
+        logout,
+        recoverPins,
+        unlockWithPassphrase,
+        setupPassphrase,
+        exportIdentity,
+        importIdentity,
+        loadOlderMessages,
+        togglePushNotifications,
+    };
 
     return (
         <AppContext.Provider value={value}>

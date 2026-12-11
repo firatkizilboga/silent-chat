@@ -12,12 +12,13 @@ import asyncio
 import uuid
 import json
 from typing import Literal, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import logging
 
 from app.services.security import get_current_user, get_user_from_token
 from app.db import db
 from app.services.websockets import manager
+from app.services.webpush import schedule_push_to_user
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ class Message(BaseModel):
     type: Literal["TEXT", "FILE", "SELF_SYNC"]
     encryptedMessage: str
     signature: str
+    clientMsgId: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
 
 @router.post("/messages", status_code=status.HTTP_202_ACCEPTED)
@@ -47,27 +49,44 @@ async def post_message(message: Message, sender_alias: str = Depends(get_current
     full_message["senderAlias"] = sender_alias
     full_message["serverTimestamp"] = datetime.now(UTC).isoformat()
 
-    # Handle FILE type - store content separately
+    file_id = None
     if message.type == "FILE":
         file_id = str(uuid.uuid4())
-        encrypted_content = message.encryptedMessage
-
         full_message["encryptedMessage"] = json.dumps({"fileId": file_id})
 
-        message_id = await db.add_message(full_message)
-
-        await db.add_file(
-            file_id, message_id, sender_alias, message.recipientAlias, encrypted_content
-        )
-    else:
-        message_id = await db.add_message(full_message)
+    message_id, timestamp, inserted = await db.add_message(full_message, file_id, message.encryptedMessage)
+    receipt = {"message": "Message accepted", "id": message_id, "serverTimestamp": timestamp}
+    if not inserted:
+        return receipt
 
     # Push notification via WebSocket
     # We include the ID so the client can deduplicate if they also poll
     full_message["id"] = message_id
     await manager.send_personal_message(full_message, message.recipientAlias)
 
-    return {"message": "Message accepted"}
+    # Trigger zero-knowledge Web Push wakeup for background/closed devices
+    if message.type in ("TEXT", "FILE") and message.recipientAlias != sender_alias:
+        schedule_push_to_user(
+            message.recipientAlias,
+            {
+                "title": "silentchat",
+                "body": "New encrypted message",
+                "tag": "silentchat-message",
+                "url": "/",
+            },
+        )
+
+    return receipt
+
+
+class MessageTimeLookup(BaseModel):
+    receivedIds: list[int] = Field(max_length=250)
+    sentClientIds: list[str] = Field(max_length=250)
+
+
+@router.post("/messages/times")
+async def get_message_times(lookup: MessageTimeLookup, current_user: str = Depends(get_current_user)):
+    return await db.get_message_times(current_user, lookup.receivedIds, lookup.sentClientIds)
 
 
 handlers = {}
