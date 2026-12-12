@@ -51,7 +51,7 @@ if [ ! -f "$BUILD_DIR/openssl/install/lib/libcrypto.a" ]; then
         export CROSS_TOP="$(dirname "$(dirname "$SDK_ABS")")"
         export CROSS_SDK="$(basename "$SDK_ABS")"
         CC="$CLANG" \
-        CFLAGS="$CFLAGS" \
+        CFLAGS="$CFLAGS -DBROKEN_CLANG_ATOMICS" \
         AR="$AR" RANLIB="$RANLIB" \
         "$OPENSSL_SRC/Configure" iphoneos-cross \
             no-shared no-tests no-dso no-async no-engine no-ui-console \
@@ -97,7 +97,8 @@ done
     "${APP_OBJS[@]}" "$BUILD_DIR/libs/sc_ios_bridge.o" \
     "$BUILD_DIR/libs/libsilentclient.a" "$BUILD_DIR/libs/libsilent.a" \
     "$OSSL_LIB/libssl.a" "$OSSL_LIB/libcrypto.a" \
-    -framework UIKit -framework Foundation -framework QuartzCore -framework CoreFoundation \
+    -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework CoreFoundation \
+    -framework AVFoundation -framework MediaPlayer -framework MobileCoreServices \
     -o "$BUILD_DIR/SilentChat"
 "$LDID" -S"$ROOT_DIR/app/entitlements.plist" "$BUILD_DIR/SilentChat"
 
@@ -123,6 +124,9 @@ chmod 0755 "$STAGE_DIR/DEBIAN/postinst" "$STAGE_DIR/DEBIAN/prerm"
 
 cp "$BUILD_DIR/SilentChat" "$STAGE_DIR/Applications/SilentChat.app/SilentChat"
 cp "$ROOT_DIR/app/Info.plist" "$STAGE_DIR/Applications/SilentChat.app/Info.plist"
+for icon in "$ROOT_DIR"/app/Icon*.png; do
+    [ -f "$icon" ] && cp "$icon" "$STAGE_DIR/Applications/SilentChat.app/"
+done
 cp "$ROOT_DIR/scripts/deapple.sh" "$STAGE_DIR/Applications/SilentChat.app/deapple.sh"
 chmod 0755 "$STAGE_DIR/Applications/SilentChat.app/SilentChat" "$STAGE_DIR/Applications/SilentChat.app/deapple.sh"
 
@@ -142,7 +146,7 @@ chmod 0755 "$STAGE_DIR/usr/libexec/silentchatd"
 cp "$ROOT_DIR/daemon/com.silentchat.daemon.plist" "$STAGE_DIR/Library/LaunchDaemons/com.silentchat.daemon.plist"
 
 OUT_DEB="$ROOT_DIR/build/silentchat-ios6_1.0.0_iphoneos-arm.deb"
-dpkg-deb -Zgzip -b "$STAGE_DIR" "$OUT_DEB"
+dpkg-deb --root-owner-group -Zgzip -b "$STAGE_DIR" "$OUT_DEB"
 echo "Built: $OUT_DEB"
 echo "Install on iPod via SSH:"
 echo "  scp $OUT_DEB root@<ipod-ip>:/tmp/"

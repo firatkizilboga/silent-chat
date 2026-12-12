@@ -2,12 +2,15 @@
 #import "SCUnlockViewController.h"
 #import "SCChatListViewController.h"
 #import <CoreFoundation/CoreFoundation.h>
+#import <unistd.h>
 
 NSString *const SCClientDidUpdateNotification = @"SCClientDidUpdateNotification";
 NSString *const SCClientPinMismatchNotification = @"SCClientPinMismatchNotification";
 
 static NSString *const kDefaultServerURL = @"https://silentchat-api.firatkizilboga.com";
 static NSString *const kServerURLPrefKey = @"SCServerURL";
+static NSString *const kPollIntervalPrefKey = @"SCPollIntervalSec";
+static const NSInteger kDefaultPollIntervalSec = 60;
 
 static void onDaemonNewMessage(CFNotificationCenterRef center,
                                void *observer,
@@ -36,7 +39,7 @@ static void onDaemonNewMessage(CFNotificationCenterRef center,
 
 @interface SCAppDelegate ()
 @property (nonatomic, assign, readwrite) sc_ios_bridge *bridge;
-@property (nonatomic, assign, readwrite) dispatch_queue_t workerQueue;
+@property (nonatomic, strong, readwrite) dispatch_queue_t workerQueue;
 @end
 
 @implementation SCAppDelegate
@@ -57,6 +60,25 @@ static void onDaemonNewMessage(CFNotificationCenterRef center,
         [[NSUserDefaults standardUserDefaults] synchronize];
         [self recreateBridge];
     }
+}
+
+- (NSInteger)pollIntervalSeconds {
+    NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:kPollIntervalPrefKey];
+    if (v < 1) return kDefaultPollIntervalSec;
+    if (v > 3600) return 3600;
+    return v;
+}
+
+- (void)setPollIntervalSeconds:(NSInteger)seconds {
+    if (seconds < 1) seconds = 1;
+    if (seconds > 3600) seconds = 3600;
+    [[NSUserDefaults standardUserDefaults] setInteger:seconds forKey:kPollIntervalPrefKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    dispatch_async(self.workerQueue, ^{
+        if (self.bridge) {
+            sc_ios_bridge_set_poll_interval(self.bridge, (int)seconds);
+        }
+    });
 }
 
 - (NSString *)vaultDirectory {
@@ -87,6 +109,9 @@ static void onDaemonNewMessage(CFNotificationCenterRef center,
                              [dataDir UTF8String],
                              caPath ? [caPath UTF8String] : NULL,
                              &b);
+        if (b) {
+            sc_ios_bridge_set_poll_interval(b, (int)[self pollIntervalSeconds]);
+        }
         self.bridge = b;
     });
 }
@@ -169,8 +194,19 @@ static void onDaemonNewMessage(CFNotificationCenterRef center,
     return snapshot;
 }
 
+- (void)setAppActiveFlag:(BOOL)active {
+    NSString *flagPath = [[self vaultDirectory] stringByAppendingPathComponent:@"app_active"];
+    if (active) {
+        NSString *pidStr = [NSString stringWithFormat:@"%d\n", (int)getpid()];
+        [pidStr writeToFile:flagPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } else {
+        [[NSFileManager defaultManager] removeItemAtPath:flagPath error:nil];
+    }
+}
+
 - (void)applicationDidBecomeActive:(UIApplication *)application {
     application.applicationIconBadgeNumber = 0;
+    [self setAppActiveFlag:YES];
     dispatch_async(self.workerQueue, ^{
         NSDictionary *st = [self currentStatus];
         if ([st[@"unlocked"] boolValue]) {
@@ -180,8 +216,29 @@ static void onDaemonNewMessage(CFNotificationCenterRef center,
     });
 }
 
+- (void)applicationWillResignActive:(UIApplication *)application {
+    (void)application;
+    [self setAppActiveFlag:NO];
+    dispatch_async(self.workerQueue, ^{
+        if (self.bridge) {
+            sc_ios_bridge_write_daemon_state(self.bridge);
+        }
+    });
+}
+
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+    (void)application;
+    [self setAppActiveFlag:NO];
+    dispatch_async(self.workerQueue, ^{
+        if (self.bridge) {
+            sc_ios_bridge_write_daemon_state(self.bridge);
+        }
+    });
+}
+
 - (void)applicationWillTerminate:(UIApplication *)application {
     (void)application;
+    [self setAppActiveFlag:NO];
     CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                                             (__bridge const void *)(self));
     if (self.bridge) {

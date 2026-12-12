@@ -17,6 +17,7 @@ struct sc_ios_bridge {
     sc_storage_ops storage{};
     bool has_storage = false;
     sc_client *client = nullptr;
+    int poll_interval_sec = 0;
 };
 
 namespace {
@@ -99,7 +100,8 @@ void writeDaemonStateLocked(sc_ios_bridge *b) {
 
     std::string out = "{\"serverUrl\":\"" + jsonEscape(b->server_url) +
                       "\",\"token\":\"" + jsonEscape(tok) +
-                      "\",\"lastMessageId\":" + std::to_string(wm) + "}\n";
+                      "\",\"lastMessageId\":" + std::to_string(wm) +
+                      ",\"pollIntervalSec\":" + std::to_string(b->poll_interval_sec) + "}\n";
     writeFileAtomic(b->data_dir + "/daemon_state.json", out);
 }
 
@@ -386,6 +388,16 @@ sc_status sc_ios_bridge_poll_event(sc_ios_bridge *bridge, char **out_event_json)
 sc_status sc_ios_bridge_write_daemon_state(sc_ios_bridge *bridge) {
     if (!bridge) return SC_ERR_BAD_ARG;
     std::lock_guard<std::mutex> lk(bridge->mu);
+    writeDaemonStateLocked(bridge);
+    return SC_OK;
+}
+
+sc_status sc_ios_bridge_set_poll_interval(sc_ios_bridge *bridge, int seconds) {
+    if (!bridge) return SC_ERR_BAD_ARG;
+    if (seconds < 1) seconds = 1;
+    if (seconds > 3600) seconds = 3600;
+    std::lock_guard<std::mutex> lk(bridge->mu);
+    bridge->poll_interval_sec = seconds;
     writeDaemonStateLocked(bridge);
     return SC_OK;
 }

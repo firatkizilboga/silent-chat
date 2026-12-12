@@ -85,9 +85,10 @@ sc_status sc_ios_bridge_read_media(
     size_t *out_len);
 sc_status sc_ios_bridge_poll_event(sc_ios_bridge *bridge, char **out_event_json);
 
-/* Persist non-secret daemon wakeup metadata (serverUrl + lastMessageId + JWT)
+/* Persist non-secret daemon wakeup metadata (serverUrl + lastMessageId + JWT + pollIntervalSec)
  * so silentchatd can wake from deep sleep and check for new encrypted messages. */
 sc_status sc_ios_bridge_write_daemon_state(sc_ios_bridge *bridge);
+sc_status sc_ios_bridge_set_poll_interval(sc_ios_bridge *bridge, int seconds);
 
 #ifdef __cplusplus
 }

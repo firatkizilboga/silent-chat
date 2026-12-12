@@ -13,6 +13,7 @@ HOSTS_FILE="/etc/hosts"
 MARKER_BEGIN="# BEGIN SILENTCHAT DEAPPLE"
 MARKER_END="# END SILENTCHAT DEAPPLE"
 
+# Note: Do NOT disable com.apple.CrashHousekeeping.plist — Aquila untethered jailbreak hooks it at boot!
 APPLE_DAEMONS="
 com.apple.apsd.plist
 com.apple.itunesstored.plist
@@ -26,7 +27,6 @@ com.apple.ReportCrash.SafetyNet.plist
 com.apple.ReportCrash.SimulateCrash.plist
 com.apple.ReportCrash.StackShot.plist
 com.apple.DumpPanic.plist
-com.apple.CrashHousekeeping.plist
 com.apple.locationd.plist
 "
 

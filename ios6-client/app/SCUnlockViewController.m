@@ -1,6 +1,7 @@
 #import "SCUnlockViewController.h"
 #import "SCAppDelegate.h"
 #import "sc_ios_bridge.h"
+#import <QuartzCore/QuartzCore.h>
 
 static const NSInteger kWipeAlertTag = 101;
 static const NSInteger kServerAlertTag = 102;
@@ -81,8 +82,15 @@ static NSString *firstErrorMessage(NSArray *events, NSString *fallback) {
     tf.secureTextEntry = secure;
     tf.autocorrectionType = UITextAutocorrectionTypeNo;
     tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    tf.borderStyle = UITextBorderStyleRoundedRect;
+    tf.borderStyle = UITextBorderStyleNone;
     tf.backgroundColor = [UIColor whiteColor];
+    tf.layer.cornerRadius = 6.0f;
+    tf.layer.masksToBounds = YES;
+    tf.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+    tf.leftView = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 10.0f, 1.0f)];
+    tf.leftViewMode = UITextFieldViewModeAlways;
+    tf.rightView = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 8.0f, 1.0f)];
+    tf.rightViewMode = UITextFieldViewModeAlways;
     tf.textColor = [UIColor blackColor];
     tf.font = [UIFont systemFontOfSize:15.0f];
     tf.delegate = self;
@@ -143,6 +151,8 @@ static NSString *firstErrorMessage(NSArray *events, NSString *fallback) {
         self.importBox = [[UITextView alloc] initWithFrame:CGRectMake(pad, y, fw, 82.0f)];
         self.importBox.font = [UIFont fontWithName:@"Courier" size:12.0f];
         self.importBox.backgroundColor = [UIColor whiteColor];
+        self.importBox.layer.cornerRadius = 6.0f;
+        self.importBox.layer.masksToBounds = YES;
         self.importBox.textColor = [UIColor blackColor];
         self.importBox.autocorrectionType = UITextAutocorrectionTypeNo;
         self.importBox.autocapitalizationType = UITextAutocapitalizationTypeNone;

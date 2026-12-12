@@ -1,10 +1,22 @@
 #import "SCChatViewController.h"
 #import "SCAppDelegate.h"
 #import "sc_ios_bridge.h"
+#import <AVFoundation/AVFoundation.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <MobileCoreServices/MobileCoreServices.h>
 #import <QuartzCore/QuartzCore.h>
 
 static const CGFloat kComposerHeight = 44.0f;
 static const uint32_t kInitialPageLimit = 30u;
+static const NSUInteger kMaxVideoBytes = 14u * 1024u * 1024u;
+
+static NSString *sanitizeFilename(NSString *name, NSString *fallback) {
+    NSString *base = [name lastPathComponent];
+    if (base.length == 0 || [base isEqualToString:@"."] || [base isEqualToString:@".."]) {
+        return fallback;
+    }
+    return base;
+}
 
 static NSString *safeString(id obj) {
     return [obj isKindOfClass:[NSString class]] ? obj : @"";
@@ -42,6 +54,9 @@ static UIImage *downscaleImage(UIImage *src, CGFloat maxDimension) {
 @property (nonatomic, strong) UIButton *sendButton;
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, assign) CGFloat keyboardHeight;
+@property (nonatomic, copy) NSString *tempMediaPath;
+@property (nonatomic, strong) UIDocumentInteractionController *docController;
+@property (nonatomic, strong) UIImage *previewImage;
 @end
 
 @implementation SCChatViewController
@@ -94,8 +109,15 @@ static UIImage *downscaleImage(UIImage *src, CGFloat maxDimension) {
     [self.composerBar addSubview:camBtn];
 
     self.inputField = [[UITextField alloc] initWithFrame:CGRectZero];
-    self.inputField.borderStyle = UITextBorderStyleRoundedRect;
+    self.inputField.borderStyle = UITextBorderStyleNone;
     self.inputField.backgroundColor = [UIColor whiteColor];
+    self.inputField.layer.cornerRadius = 6.0f;
+    self.inputField.layer.masksToBounds = YES;
+    self.inputField.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+    self.inputField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 10.0f, 1.0f)];
+    self.inputField.leftViewMode = UITextFieldViewModeAlways;
+    self.inputField.rightView = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 8.0f, 1.0f)];
+    self.inputField.rightViewMode = UITextFieldViewModeAlways;
     self.inputField.textColor = [UIColor blackColor];
     self.inputField.placeholder = @"Message...";
     self.inputField.font = [UIFont systemFontOfSize:15.0f];
@@ -134,7 +156,7 @@ static UIImage *downscaleImage(UIImage *src, CGFloat maxDimension) {
     [super viewWillAppear:animated];
     [self markRead];
     [self.pollTimer invalidate];
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:3.0
                                                       target:self
                                                     selector:@selector(syncNow)
                                                     userInfo:nil
@@ -147,9 +169,17 @@ static UIImage *downscaleImage(UIImage *src, CGFloat maxDimension) {
     self.pollTimer = nil;
 }
 
+- (void)cleanupTempMedia {
+    if (self.tempMediaPath.length > 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:self.tempMediaPath error:nil];
+        self.tempMediaPath = nil;
+    }
+}
+
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self.pollTimer invalidate];
+    [self cleanupTempMedia];
 }
 
 - (void)dismissKeyboard {
@@ -265,50 +295,144 @@ static UIImage *downscaleImage(UIImage *src, CGFloat maxDimension) {
 - (void)pickAttachment {
     [self.inputField resignFirstResponder];
     UIActionSheet *sheet = [[UIActionSheet alloc]
-        initWithTitle:@"Send Photo"
+        initWithTitle:@"Send Photo or Video"
              delegate:self
     cancelButtonTitle:@"Cancel"
 destructiveButtonTitle:nil
-    otherButtonTitles:@"Take Photo", @"Choose Existing", nil];
+    otherButtonTitles:@"Camera (Photo / Video)", @"Choose Existing", nil];
     [sheet showInView:self.view];
 }
 
 - (void)actionSheet:(UIActionSheet *)actionSheet clickedButtonAtIndex:(NSInteger)buttonIndex {
     if (buttonIndex == actionSheet.cancelButtonIndex) return;
     NSString *title = [actionSheet buttonTitleAtIndex:buttonIndex];
-    UIImagePickerControllerSourceType src = [title isEqualToString:@"Take Photo"]
+    UIImagePickerControllerSourceType src = [title hasPrefix:@"Camera"]
         ? UIImagePickerControllerSourceTypeCamera
         : UIImagePickerControllerSourceTypePhotoLibrary;
     if (![UIImagePickerController isSourceTypeAvailable:src]) return;
 
     UIImagePickerController *picker = [[UIImagePickerController alloc] init];
     picker.sourceType = src;
+    NSArray *avail = [UIImagePickerController availableMediaTypesForSourceType:src];
+    NSMutableArray *wanted = [NSMutableArray array];
+    if ([avail containsObject:(NSString *)kUTTypeImage]) [wanted addObject:(NSString *)kUTTypeImage];
+    if ([avail containsObject:(NSString *)kUTTypeMovie]) [wanted addObject:(NSString *)kUTTypeMovie];
+    if (wanted.count > 0) picker.mediaTypes = wanted;
+    picker.videoQuality = UIImagePickerControllerQualityTypeMedium;
+    picker.videoMaximumDuration = 60.0;
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
 
+- (void)sendVideoAtURL:(NSURL *)videoURL {
+    if (!videoURL) return;
+    SCAppDelegate *app = [SCAppDelegate shared];
+    NSString *peer = self.peer;
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoURL options:nil];
+    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"sc_out_%lld.mp4", (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)]];
+    [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+    NSURL *outURL = [NSURL fileURLWithPath:outPath];
+
+    AVAssetExportSession *exporter = [[AVAssetExportSession alloc] initWithAsset:asset
+                                                                      presetName:AVAssetExportPresetMediumQuality];
+    if (!exporter || ![exporter.supportedFileTypes containsObject:AVFileTypeMPEG4]) {
+        /* Fallback: send raw picked movie if MP4 export is unavailable */
+        dispatch_async(app.workerQueue, ^{
+            @autoreleasepool {
+                NSData *raw = [NSData dataWithContentsOfURL:videoURL];
+                if (!raw || raw.length == 0 || raw.length > kMaxVideoBytes) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [[[UIAlertView alloc] initWithTitle:@"Video Too Large"
+                                                    message:@"Keep videos under 14 MB for the iPod's 256 MB RAM."
+                                                   delegate:nil
+                                          cancelButtonTitle:@"OK"
+                                          otherButtonTitles:nil] show];
+                    });
+                    return;
+                }
+                sc_ios_bridge_queue_send_file(app.bridge, [peer UTF8String], "video.mov", "video/quicktime",
+                                              (const uint8_t *)raw.bytes, raw.length, NULL);
+                [app drainEventsAndNotify];
+                sc_ios_bridge_pump_http(app.bridge);
+                [app drainEventsAndNotify];
+            }
+        });
+        return;
+    }
+
+    exporter.outputURL = outURL;
+    exporter.outputFileType = AVFileTypeMPEG4;
+    exporter.shouldOptimizeForNetworkUse = YES;
+    [exporter exportAsynchronouslyWithCompletionHandler:^{
+        if (exporter.status != AVAssetExportSessionStatusCompleted) {
+            [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[[UIAlertView alloc] initWithTitle:@"Video Export Failed"
+                                            message:(exporter.error.localizedDescription ?: @"Could not prepare video.")
+                                           delegate:nil
+                                  cancelButtonTitle:@"OK"
+                                  otherButtonTitles:nil] show];
+            });
+            return;
+        }
+        dispatch_async(app.workerQueue, ^{
+            @autoreleasepool {
+                NSData *mp4 = [NSData dataWithContentsOfFile:outPath];
+                [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+                if (!mp4 || mp4.length == 0) return;
+                if (mp4.length > kMaxVideoBytes) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [[[UIAlertView alloc] initWithTitle:@"Video Too Large"
+                                                    message:@"Keep videos under 14 MB (short clip) for the iPod's 256 MB RAM."
+                                                   delegate:nil
+                                          cancelButtonTitle:@"OK"
+                                          otherButtonTitles:nil] show];
+                    });
+                    return;
+                }
+                sc_ios_bridge_queue_send_file(app.bridge, [peer UTF8String], "video.mp4", "video/mp4",
+                                              (const uint8_t *)mp4.bytes, mp4.length, NULL);
+                [app drainEventsAndNotify];
+                sc_ios_bridge_pump_http(app.bridge);
+                [app drainEventsAndNotify];
+            }
+        });
+    }];
+}
+
 - (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary *)info {
+    NSString *mediaType = info[UIImagePickerControllerMediaType];
     UIImage *rawImg = info[UIImagePickerControllerOriginalImage];
+    NSURL *videoURL = info[UIImagePickerControllerMediaURL];
     [picker dismissViewControllerAnimated:YES completion:nil];
+
+    if ([mediaType isEqualToString:(NSString *)kUTTypeMovie] && videoURL) {
+        [self sendVideoAtURL:videoURL];
+        return;
+    }
     if (!rawImg) return;
 
     SCAppDelegate *app = [SCAppDelegate shared];
     NSString *peer = self.peer;
     dispatch_async(app.workerQueue, ^{
-        UIImage *scaled = downscaleImage(rawImg, 1280.0f);
-        NSData *jpeg = UIImageJPEGRepresentation(scaled, 0.75f);
-        if (!jpeg) return;
-        sc_ios_bridge_queue_send_file(
-            app.bridge,
-            [peer UTF8String],
-            "photo.jpg",
-            "image/jpeg",
-            (const uint8_t *)jpeg.bytes,
-            jpeg.length,
-            NULL);
-        [app drainEventsAndNotify];
-        sc_ios_bridge_pump_http(app.bridge);
-        [app drainEventsAndNotify];
+        @autoreleasepool {
+            UIImage *scaled = downscaleImage(rawImg, 1280.0f);
+            NSData *jpeg = UIImageJPEGRepresentation(scaled, 0.75f);
+            if (!jpeg) return;
+            sc_ios_bridge_queue_send_file(
+                app.bridge,
+                [peer UTF8String],
+                "photo.jpg",
+                "image/jpeg",
+                (const uint8_t *)jpeg.bytes,
+                jpeg.length,
+                NULL);
+            [app drainEventsAndNotify];
+            sc_ios_bridge_pump_http(app.bridge);
+            [app drainEventsAndNotify];
+        }
     });
 }
 
@@ -357,7 +481,14 @@ destructiveButtonTitle:nil
     NSDictionary *att = safeDict(msg[@"attachment"]);
     if (att && body.length == 0) {
         NSString *name = safeString(att[@"name"]);
-        body = [NSString stringWithFormat:@"[%@]", name.length > 0 ? name : @"Attachment"];
+        NSString *mime = safeString(att[@"type"]);
+        if ([mime hasPrefix:@"video/"]) {
+            body = [NSString stringWithFormat:@"▶ %@\nTap to play video", name.length > 0 ? name : @"video.mp4"];
+        } else if ([mime hasPrefix:@"image/"]) {
+            body = name.length > 0 ? name : @"Photo";
+        } else {
+            body = [NSString stringWithFormat:@"[%@]\nTap to open", name.length > 0 ? name : @"Attachment"];
+        }
     }
     NSString *status = safeString(msg[@"status"]);
     if ([status isEqualToString:@"sending"]) {
@@ -474,6 +605,131 @@ destructiveButtonTitle:nil
     return cell;
 }
 
+- (void)onMovieFinished:(NSNotification *)note {
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:MPMoviePlayerPlaybackDidFinishNotification
+                                                  object:note.object];
+    [self cleanupTempMedia];
+}
+
+- (void)closeImagePreview {
+    self.previewImage = nil;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)savePreviewImage {
+    if (!self.previewImage) return;
+    UIImageWriteToSavedPhotosAlbum(self.previewImage, nil, NULL, NULL);
+    [[[UIAlertView alloc] initWithTitle:@"Saved"
+                                message:@"Photo saved to Camera Roll."
+                               delegate:nil
+                      cancelButtonTitle:@"OK"
+                      otherButtonTitles:nil] show];
+}
+
+- (void)openAttachment:(NSDictionary *)att {
+    NSString *blobId = safeString(att[@"blobId"]);
+    if (blobId.length == 0) return;
+    NSString *mime = safeString(att[@"type"]);
+    NSString *name = safeString(att[@"name"]);
+    SCAppDelegate *app = [SCAppDelegate shared];
+
+    dispatch_async(app.workerQueue, ^{
+        @autoreleasepool {
+            uint8_t *raw = NULL;
+            size_t len = 0;
+            if (sc_ios_bridge_read_media(app.bridge, [blobId UTF8String], &raw, &len) != SC_OK || !raw || len == 0) {
+                if (raw) sc_free(raw);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[[UIAlertView alloc] initWithTitle:@"Unavailable"
+                                                message:@"Could not decrypt attachment from local vault."
+                                               delegate:nil
+                                      cancelButtonTitle:@"OK"
+                                      otherButtonTitles:nil] show];
+                });
+                return;
+            }
+            NSData *data = [NSData dataWithBytes:raw length:len];
+            sc_free(raw);
+
+            if ([mime hasPrefix:@"image/"]) {
+                UIImage *img = [UIImage imageWithData:data];
+                if (!img) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.previewImage = img;
+                    UIViewController *vc = [[UIViewController alloc] init];
+                    vc.view.backgroundColor = [UIColor blackColor];
+                    vc.title = name.length > 0 ? name : @"Photo";
+                    UIImageView *iv = [[UIImageView alloc] initWithFrame:vc.view.bounds];
+                    iv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                    iv.contentMode = UIViewContentModeScaleAspectFit;
+                    iv.image = img;
+                    [vc.view addSubview:iv];
+                    vc.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+                        initWithTitle:@"Close"
+                                style:UIBarButtonItemStyleBordered
+                               target:self
+                               action:@selector(closeImagePreview)];
+                    vc.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+                        initWithTitle:@"Save"
+                                style:UIBarButtonItemStyleDone
+                               target:self
+                               action:@selector(savePreviewImage)];
+                    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+                    nav.navigationBar.barStyle = UIBarStyleBlack;
+                    [self presentViewController:nav animated:YES completion:nil];
+                });
+                return;
+            }
+
+            NSString *fallbackName = [mime hasPrefix:@"video/"] ? @"video.mp4" : @"file.bin";
+            NSString *safeName = sanitizeFilename(name, fallbackName);
+            if ([mime hasPrefix:@"video/"] && [safeName pathExtension].length == 0) {
+                safeName = [safeName stringByAppendingPathExtension:@"mp4"];
+            }
+            NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                 [NSString stringWithFormat:@"sc_view_%lld_%@",
+                                  (long long)([[NSDate date] timeIntervalSince1970] * 1000.0), safeName]];
+            [data writeToFile:tmpPath atomically:YES];
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self cleanupTempMedia];
+                self.tempMediaPath = tmpPath;
+                NSURL *fileURL = [NSURL fileURLWithPath:tmpPath];
+                if ([mime hasPrefix:@"video/"]) {
+                    MPMoviePlayerViewController *playerVC = [[MPMoviePlayerViewController alloc] initWithContentURL:fileURL];
+                    [[NSNotificationCenter defaultCenter] addObserver:self
+                                                             selector:@selector(onMovieFinished:)
+                                                                 name:MPMoviePlayerPlaybackDidFinishNotification
+                                                               object:playerVC.moviePlayer];
+                    [self presentMoviePlayerViewControllerAnimated:playerVC];
+                } else {
+                    self.docController = [UIDocumentInteractionController interactionControllerWithURL:fileURL];
+                    self.docController.delegate = self;
+                    if (![self.docController presentPreviewAnimated:YES]) {
+                        [self.docController presentOptionsMenuFromRect:self.view.bounds inView:self.view animated:YES];
+                    }
+                }
+            });
+        }
+    });
+}
+
+- (UIViewController *)documentInteractionControllerViewControllerForPreview:(UIDocumentInteractionController *)controller {
+    (void)controller;
+    return self;
+}
+
+- (void)documentInteractionControllerDidEndPreview:(UIDocumentInteractionController *)controller {
+    (void)controller;
+    [self cleanupTempMedia];
+}
+
+- (void)documentInteractionControllerDidDismissOptionsMenu:(UIDocumentInteractionController *)controller {
+    (void)controller;
+    [self cleanupTempMedia];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
     NSDictionary *msg = safeDict(self.messages[(NSUInteger)indexPath.row]);
@@ -488,6 +744,11 @@ destructiveButtonTitle:nil
             sc_ios_bridge_pump_http(app.bridge);
             [app drainEventsAndNotify];
         });
+        return;
+    }
+    NSDictionary *att = safeDict(msg[@"attachment"]);
+    if (att) {
+        [self openAttachment:att];
     }
 }
 

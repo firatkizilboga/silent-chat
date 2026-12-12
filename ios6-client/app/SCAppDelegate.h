@@ -9,11 +9,13 @@ extern NSString *const SCClientPinMismatchNotification;
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, strong) UINavigationController *navController;
 @property (nonatomic, assign, readonly) sc_ios_bridge *bridge;
-@property (nonatomic, assign, readonly) dispatch_queue_t workerQueue;
+@property (nonatomic, strong, readonly) dispatch_queue_t workerQueue;
 
 + (SCAppDelegate *)shared;
 - (NSString *)serverURL;
 - (void)setServerURL:(NSString *)url;
+- (NSInteger)pollIntervalSeconds;
+- (void)setPollIntervalSeconds:(NSInteger)seconds;
 - (void)recreateBridge;
 - (NSDictionary *)currentStatus;
 - (NSArray *)drainEventsAndNotify;

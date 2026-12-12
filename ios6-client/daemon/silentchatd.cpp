@@ -28,6 +28,7 @@
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -48,6 +49,7 @@ struct DaemonState {
     std::string server_url;
     std::string token;
     int64_t last_message_id = 0;
+    int poll_interval_sec = 0;
 };
 
 std::string extractJsonString(const std::string &json, const std::string &key) {
@@ -69,16 +71,23 @@ std::string extractJsonString(const std::string &json, const std::string &key) {
     return out;
 }
 
-int64_t extractJsonInt(const std::string &json, const std::string &key) {
+int64_t extractMaxJsonInt(const std::string &json, const std::string &key) {
     std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return 0;
-    pos += needle.size();
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
-    if (pos >= json.size() || json[pos] != ':') return 0;
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
-    return std::atoll(json.c_str() + pos);
+    int64_t best = 0;
+    size_t search_from = 0;
+    while (true) {
+        size_t pos = json.find(needle, search_from);
+        if (pos == std::string::npos) break;
+        pos += needle.size();
+        search_from = pos;
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+        if (pos >= json.size() || json[pos] != ':') continue;
+        ++pos;
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+        int64_t val = std::atoll(json.c_str() + pos);
+        if (val > best) best = val;
+    }
+    return best;
 }
 
 bool readDaemonState(const std::string &path, DaemonState &out) {
@@ -89,7 +98,8 @@ bool readDaemonState(const std::string &path, DaemonState &out) {
     std::string raw = ss.str();
     out.server_url = extractJsonString(raw, "serverUrl");
     out.token = extractJsonString(raw, "token");
-    out.last_message_id = extractJsonInt(raw, "lastMessageId");
+    out.last_message_id = extractMaxJsonInt(raw, "lastMessageId");
+    out.poll_interval_sec = static_cast<int>(extractMaxJsonInt(raw, "pollIntervalSec"));
     return !out.server_url.empty() && !out.token.empty();
 }
 
@@ -127,16 +137,76 @@ bool parseUrl(const std::string &url, ParsedUrl &out) {
     return !out.host.empty();
 }
 
-/* Returns highest message ID > since if new message found, 0 if none, -1 on network/auth error. */
-int64_t checkForNewMessage(const DaemonState &st, int64_t since_id, const std::string &ca_path) {
+struct PollResult {
+    int64_t max_seen_id = 0;
+    int64_t notify_id = 0;
+    bool error = false;
+};
+
+/* Scan top-level JSON objects in the /messages array; advance max_seen_id across all items
+ * (including SELF_SYNC) but only set notify_id for incoming TEXT/FILE messages from another user. */
+void parseMessagesArray(const std::string &body, int64_t since_id, PollResult &res) {
+    size_t n = body.size();
+    size_t i = 0;
+    while (i < n) {
+        if (body[i] != '{') { ++i; continue; }
+        size_t start = i;
+        int depth = 0;
+        bool in_str = false;
+        while (i < n) {
+            char c = body[i++];
+            if (in_str) {
+                if (c == '\\' && i < n) ++i;
+                else if (c == '"') in_str = false;
+            } else {
+                if (c == '"') in_str = true;
+                else if (c == '{') ++depth;
+                else if (c == '}') {
+                    if (--depth == 0) break;
+                }
+            }
+        }
+        std::string obj = body.substr(start, i - start);
+        int64_t id = extractMaxJsonInt(obj, "id");
+        if (id <= since_id) continue;
+        if (id > res.max_seen_id) res.max_seen_id = id;
+
+        std::string msg_type = extractJsonString(obj, "type");
+        std::string sender = extractJsonString(obj, "senderAlias");
+        std::string recipient = extractJsonString(obj, "recipientAlias");
+        bool is_user_msg = (msg_type == "TEXT" || msg_type == "FILE");
+        bool is_from_other = sender.empty() || recipient.empty() || (sender != recipient);
+        if (is_user_msg && is_from_other && id > res.notify_id) {
+            res.notify_id = id;
+        }
+    }
+}
+
+bool isAppInForeground(const std::string &state_path) {
+    size_t slash = state_path.rfind('/');
+    std::string dir = (slash == std::string::npos) ? "." : state_path.substr(0, slash);
+    std::string flag_path = dir + "/app_active";
+    std::ifstream f(flag_path);
+    if (!f) return false;
+    int pid = 0;
+    f >> pid;
+    if (pid <= 1) return false;
+    return (::kill(static_cast<pid_t>(pid), 0) == 0);
+}
+
+PollResult checkForNewMessage(const DaemonState &st, int64_t since_id, const std::string &ca_path) {
+    PollResult result;
     ParsedUrl u;
-    if (!parseUrl(st.server_url, u)) return -1;
+    if (!parseUrl(st.server_url, u)) { result.error = true; return result; }
 
     struct addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *res = nullptr;
-    if (::getaddrinfo(u.host.c_str(), u.port.c_str(), &hints, &res) != 0 || !res) return -1;
+    if (::getaddrinfo(u.host.c_str(), u.port.c_str(), &hints, &res) != 0 || !res) {
+        result.error = true;
+        return result;
+    }
 
     int fd = -1;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
@@ -149,7 +219,7 @@ int64_t checkForNewMessage(const DaemonState &st, int64_t since_id, const std::s
         ::close(s);
     }
     ::freeaddrinfo(res);
-    if (fd < 0) return -1;
+    if (fd < 0) { result.error = true; return result; }
 
     SSL_CTX *ctx = nullptr;
     SSL *ssl = nullptr;
@@ -161,26 +231,26 @@ int64_t checkForNewMessage(const DaemonState &st, int64_t since_id, const std::s
 
     if (u.https) {
         ctx = SSL_CTX_new(TLS_client_method());
-        if (!ctx) { cleanup(); return -1; }
+        if (!ctx) { cleanup(); result.error = true; return result; }
         SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
         if (!ca_path.empty()) {
             if (SSL_CTX_load_verify_locations(ctx, ca_path.c_str(), nullptr) != 1) {
-                cleanup(); return -1;
+                cleanup(); result.error = true; return result;
             }
         } else {
             SSL_CTX_set_default_verify_paths(ctx);
         }
         ssl = SSL_new(ctx);
-        if (!ssl) { cleanup(); return -1; }
+        if (!ssl) { cleanup(); result.error = true; return result; }
         SSL_set_tlsext_host_name(ssl, u.host.c_str());
         SSL_set1_host(ssl, u.host.c_str());
         SSL_set_fd(ssl, fd);
-        if (SSL_connect(ssl) != 1) { ERR_clear_error(); cleanup(); return -1; }
+        if (SSL_connect(ssl) != 1) { ERR_clear_error(); cleanup(); result.error = true; return result; }
     }
 
     std::string req = "GET " + u.base_path + "/messages?since=" + std::to_string(since_id) +
-                      "&limit=1&timeout_seconds=0 HTTP/1.1\r\n"
+                      "&limit=100&timeout_seconds=0 HTTP/1.1\r\n"
                       "Host: " + u.host + "\r\n"
                       "Authorization: Bearer " + st.token + "\r\n"
                       "User-Agent: silentchatd/1.0\r\n"
@@ -190,7 +260,7 @@ int64_t checkForNewMessage(const DaemonState &st, int64_t since_id, const std::s
     while (sent < req.size()) {
         int n = ssl ? SSL_write(ssl, req.data() + sent, static_cast<int>(req.size() - sent))
                     : static_cast<int>(::send(fd, req.data() + sent, req.size() - sent, 0));
-        if (n <= 0) { cleanup(); return -1; }
+        if (n <= 0) { cleanup(); result.error = true; return result; }
         sent += static_cast<size_t>(n);
     }
 
@@ -205,15 +275,15 @@ int64_t checkForNewMessage(const DaemonState &st, int64_t since_id, const std::s
     cleanup();
 
     size_t hdr_end = raw.find("\r\n\r\n");
-    if (hdr_end == std::string::npos) return -1;
+    if (hdr_end == std::string::npos) { result.error = true; return result; }
     int http_code = 0;
     size_t sp = raw.find(' ');
     if (sp != std::string::npos) http_code = std::atoi(raw.c_str() + sp + 1);
-    if (http_code != 200) return -1;
+    if (http_code != 200) { result.error = true; return result; }
 
     std::string body = raw.substr(hdr_end + 4);
-    int64_t found_id = extractJsonInt(body, "id");
-    return (found_id > since_id) ? found_id : 0;
+    parseMessagesArray(body, since_id, result);
+    return result;
 }
 
 #ifdef __APPLE__
@@ -258,23 +328,82 @@ struct IOKitPower {
     }
 };
 
-void postNativeIos6Notification() {
-    /* 1. Notify SilentChat.app (fires UILocalNotification if suspended or syncs if foreground) */
+void postNativeIos6Notification(bool app_in_foreground) {
+    /* Always notify SilentChat.app (syncs immediately if foreground, or fires UILocalNotification if suspended) */
     CFNotificationCenterPostNotification(
         CFNotificationCenterGetDarwinNotifyCenter(),
         CFSTR("com.silentchat.newmessage"),
         NULL, NULL, true);
 
-    /* 2. Also display a native system lock-screen notice if app was completely closed */
-    using CFUserNotifFn = int (*)(double, unsigned long, CFURLRef, CFURLRef, CFURLRef,
-                                  CFStringRef, CFStringRef, CFStringRef);
-    static auto fn = reinterpret_cast<CFUserNotifFn>(
-        dlsym(RTLD_DEFAULT, "CFUserNotificationDisplayNotice"));
-    if (fn) {
-        fn(5.0, 0, NULL, NULL, NULL,
-           CFSTR("silentchat"),
-           CFSTR("New encrypted message"),
-           CFSTR("OK"));
+    /* Do not ding or pop a system modal alert while the user is actively looking at SilentChat */
+    if (app_in_foreground) {
+        return;
+    }
+
+    /* Play native iOS 6 incoming message chime (tri-tone = 1007) */
+    using AudioPlayFn = void (*)(uint32_t);
+    static void *audio_handle = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY);
+    static auto play_sound = audio_handle
+        ? reinterpret_cast<AudioPlayFn>(dlsym(audio_handle, "AudioServicesPlaySystemSound"))
+        : nullptr;
+    if (play_sound) {
+        play_sound(1007u);
+    }
+
+    /* Display a native SpringBoard alert on both Lock Screen and Home Screen via CFUserNotificationCreate */
+    using CFUserNotifCreateFn = void *(*)(CFAllocatorRef, CFTimeInterval, CFOptionFlags, SInt32 *, CFDictionaryRef);
+    using CFUserNotifCancelFn = SInt32 (*)(void *);
+    static auto create_fn = reinterpret_cast<CFUserNotifCreateFn>(
+        dlsym(RTLD_DEFAULT, "CFUserNotificationCreate"));
+    static auto cancel_fn = reinterpret_cast<CFUserNotifCancelFn>(
+        dlsym(RTLD_DEFAULT, "CFUserNotificationCancel"));
+    static void *active_notif = nullptr;
+
+    if (active_notif && cancel_fn) {
+        cancel_fn(active_notif);
+        CFRelease(static_cast<CFTypeRef>(active_notif));
+        active_notif = nullptr;
+    }
+
+    if (create_fn) {
+        CFStringRef keys[] = {
+            CFSTR("AlertHeader"),
+            CFSTR("AlertMessage"),
+            CFSTR("DefaultButtonTitle"),
+            CFSTR("AlertTopMost"),
+            CFSTR("SBUserNotificationDontDismissOnUnlock"),
+            CFSTR("SBUserNotificationAllowMenuButtonDismissal"),
+            CFSTR("SBUserNotificationDisplayInLockScreen")
+        };
+        CFTypeRef values[] = {
+            CFSTR("SilentChat"),
+            CFSTR("New encrypted message"),
+            CFSTR("OK"),
+            kCFBooleanTrue,
+            kCFBooleanTrue,
+            kCFBooleanTrue,
+            kCFBooleanTrue
+        };
+        CFDictionaryRef dict = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            reinterpret_cast<const void **>(keys),
+            reinterpret_cast<const void **>(values),
+            static_cast<CFIndex>(sizeof(keys) / sizeof(keys[0])),
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks);
+        if (dict) {
+            SInt32 err = 0;
+            /* 3 = kCFUserNotificationPlainAlertLevel, timeout = 0 (stay until dismissed) */
+            void *notif = create_fn(kCFAllocatorDefault, 0.0, 3ul, &err, dict);
+            std::printf("silentchatd: CFUserNotificationCreate notif=%p err=%d\n", notif, static_cast<int>(err));
+            std::fflush(stdout);
+            if (notif && err == 0) {
+                active_notif = notif;
+            } else if (notif) {
+                CFRelease(static_cast<CFTypeRef>(notif));
+            }
+            CFRelease(dict);
+        }
     }
 }
 #endif
@@ -305,6 +434,9 @@ int main(int argc, char **argv) {
 
     int64_t last_notified_id = 0;
     time_t last_activity = std::time(nullptr);
+    std::printf("silentchatd: started (active=%ds idle=%ds state=%s)\n",
+                active_interval_sec, idle_interval_sec, state_path.c_str());
+    std::fflush(stdout);
 
     while (!g_stop) {
 #ifdef __APPLE__
@@ -314,16 +446,25 @@ int main(int argc, char **argv) {
         if (readDaemonState(state_path, st)) {
             int64_t effective_since = (st.last_message_id > last_notified_id)
                                     ? st.last_message_id : last_notified_id;
-            int64_t new_id = checkForNewMessage(st, effective_since, ca_path);
-            if (new_id > effective_since) {
-                last_notified_id = new_id;
-                last_activity = std::time(nullptr);
-                std::printf("silentchatd: new encrypted message detected (id=%lld)\n",
-                            static_cast<long long>(new_id));
-                std::fflush(stdout);
+            PollResult pr = checkForNewMessage(st, effective_since, ca_path);
+            if (pr.error) {
+                std::fprintf(stderr, "silentchatd: poll error (since=%lld url=%s)\n",
+                             static_cast<long long>(effective_since), st.server_url.c_str());
+                std::fflush(stderr);
+            } else {
+                if (pr.max_seen_id > last_notified_id) {
+                    last_notified_id = pr.max_seen_id;
+                }
+                if (pr.notify_id > effective_since) {
+                    last_activity = std::time(nullptr);
+                    bool fg = isAppInForeground(state_path);
+                    std::printf("silentchatd: new incoming message detected (id=%lld fg=%d)\n",
+                                static_cast<long long>(pr.notify_id), fg ? 1 : 0);
+                    std::fflush(stdout);
 #ifdef __APPLE__
-                postNativeIos6Notification();
+                    postNativeIos6Notification(fg);
 #endif
+                }
             }
         }
 
@@ -335,13 +476,26 @@ int main(int argc, char **argv) {
         }
 
         time_t now = std::time(nullptr);
-        int sleep_sec = (now - last_activity < 15 * 60) ? active_interval_sec : idle_interval_sec;
+        int sleep_sec = (st.poll_interval_sec >= 1 && st.poll_interval_sec <= 3600)
+                      ? st.poll_interval_sec
+                      : ((now - last_activity < 15 * 60) ? active_interval_sec : idle_interval_sec);
 #ifdef __APPLE__
-        power.scheduleRtcWakeInSeconds(sleep_sec);
+        if (sleep_sec >= 15) {
+            power.scheduleRtcWakeInSeconds(sleep_sec);
+        }
         power.releaseAssertion(assertion);
 #endif
+        struct stat st_before{};
+        bool had_stat = (::stat(state_path.c_str(), &st_before) == 0);
         for (int s = 0; s < sleep_sec && !g_stop; ++s) {
             ::sleep(1);
+            if (sleep_sec > 2) {
+                struct stat st_now{};
+                if (::stat(state_path.c_str(), &st_now) == 0 &&
+                    (!had_stat || st_now.st_mtime != st_before.st_mtime)) {
+                    break;
+                }
+            }
         }
     }
     return 0;

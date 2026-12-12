@@ -22,5 +22,9 @@
     <true/>
     <key>UserName</key>
     <string>root</string>
+    <key>StandardOutPath</key>
+    <string>/var/tmp/silentchatd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/tmp/silentchatd.log</string>
 </dict>
 </plist>

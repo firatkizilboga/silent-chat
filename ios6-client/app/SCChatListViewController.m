@@ -6,6 +6,7 @@
 static const NSInteger kNewChatAlertTag = 201;
 static const NSInteger kWipeConfirmTag  = 202;
 static const NSInteger kPinResetAlertTag = 203;
+static const NSInteger kPollIntervalAlertTag = 204;
 
 static NSString *safeString(id obj) {
     return [obj isKindOfClass:[NSString class]] ? obj : @"";
@@ -57,16 +58,20 @@ static NSDictionary *safeDict(id obj) {
     [self reloadFromBridge];
 }
 
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self reloadFromBridge];
-    [self triggerSync];
+- (void)restartPollTimer {
     [self.pollTimer invalidate];
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:8.0
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:3.0
                                                       target:self
                                                     selector:@selector(triggerSync)
                                                     userInfo:nil
                                                      repeats:YES];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reloadFromBridge];
+    [self triggerSync];
+    [self restartPollTimer];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -130,12 +135,14 @@ static NSDictionary *safeDict(id obj) {
 }
 
 - (void)showMenu {
+    NSInteger pollSec = [[SCAppDelegate shared] pollIntervalSeconds];
+    NSString *pollTitle = [NSString stringWithFormat:@"Poll Interval (%lds)", (long)pollSec];
     UIActionSheet *sheet = [[UIActionSheet alloc]
         initWithTitle:@"SilentChat"
              delegate:self
     cancelButtonTitle:@"Cancel"
 destructiveButtonTitle:@"Wipe & Sign Out"
-    otherButtonTitles:@"Copy Identity Backup", @"Lock Vault", nil];
+    otherButtonTitles:pollTitle, @"Copy Identity Backup", @"Lock Vault", nil];
     [sheet showInView:self.view];
 }
 
@@ -156,7 +163,21 @@ destructiveButtonTitle:@"Wipe & Sign Out"
     }
 
     NSString *title = [actionSheet buttonTitleAtIndex:buttonIndex];
-    if ([title isEqualToString:@"Copy Identity Backup"]) {
+    if ([title hasPrefix:@"Poll Interval"]) {
+        UIAlertView *av = [[UIAlertView alloc]
+            initWithTitle:@"Background Poll Interval"
+                  message:@"Seconds between background notification checks (1–3600). While open, app polls every 3s:"
+                 delegate:self
+        cancelButtonTitle:@"Cancel"
+        otherButtonTitles:@"Save", nil];
+        av.alertViewStyle = UIAlertViewStylePlainTextInput;
+        av.tag = kPollIntervalAlertTag;
+        UITextField *tf = [av textFieldAtIndex:0];
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+        tf.placeholder = @"e.g. 5 or 60";
+        tf.text = [NSString stringWithFormat:@"%ld", (long)[app pollIntervalSeconds]];
+        [av show];
+    } else if ([title isEqualToString:@"Copy Identity Backup"]) {
         char *backup = NULL;
         if (sc_ios_bridge_export_identity(app.bridge, &backup) == SC_OK && backup) {
             [UIPasteboard generalPasteboard].string = [NSString stringWithUTF8String:backup];
@@ -227,6 +248,12 @@ destructiveButtonTitle:@"Wipe & Sign Out"
                 [self.navigationController pushViewController:chat animated:YES];
             });
         });
+    } else if (alertView.tag == kPollIntervalAlertTag) {
+        NSInteger sec = [[alertView textFieldAtIndex:0].text integerValue];
+        if (sec < 1) sec = 1;
+        if (sec > 3600) sec = 3600;
+        [app setPollIntervalSeconds:sec];
+        [self restartPollTimer];
     } else if (alertView.tag == kWipeConfirmTag) {
         dispatch_async(app.workerQueue, ^{
             sc_ios_bridge_wipe(app.bridge);

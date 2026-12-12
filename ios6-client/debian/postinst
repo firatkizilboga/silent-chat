@@ -2,9 +2,10 @@
 set -e
 chmod 0755 /Applications/SilentChat.app/SilentChat /usr/libexec/silentchatd
 chown -R mobile:mobile /Applications/SilentChat.app
-chown root:wheel /usr/libexec/silentchatd /Library/LaunchDaemons/com.silentchat.daemon.plist
+chown root:wheel /Library /Library/LaunchDaemons /usr/libexec/silentchatd /Library/LaunchDaemons/com.silentchat.daemon.plist
+chmod 0755 /Library /Library/LaunchDaemons
 chmod 0644 /Library/LaunchDaemons/com.silentchat.daemon.plist
 launchctl unload /Library/LaunchDaemons/com.silentchat.daemon.plist 2>/dev/null || true
-launchctl load -w /Library/LaunchDaemons/com.silentchat.daemon.plist 2>/dev/null || true
+launchctl load -w /Library/LaunchDaemons/com.silentchat.daemon.plist || true
 su mobile -c uicache 2>/dev/null || true
 exit 0
