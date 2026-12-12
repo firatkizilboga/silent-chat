@@ -441,3 +441,162 @@ test('confirmed sign-out clears all local accounts across tabs and allows a clea
     await expect(page.locator('.pin-warning')).toHaveCount(0);
     await page.close();
 });
+
+test('Hide for me persists locally across tabs, reload and relay replay', async ({ page, browser }) => {
+    test.setTimeout(60000);
+    const peer = await browser.newPage();
+    await enroll(page, 'local-hide');
+    await enroll(peer, 'keep-copy');
+    await startChat(page, 'keep-copy');
+    await startChat(peer, 'local-hide');
+    await send(page, 'same text');
+    await expect(peer.locator('.message-row')).toHaveCount(1);
+    await send(page, 'same text');
+    await expect(peer.locator('.message-row')).toHaveCount(2);
+    await send(peer, 'incoming');
+    await expect(page.locator('.message-row')).toHaveCount(3);
+    await peer.locator('input[type=file]').first().setInputFiles('public/icon-192.png');
+    await expect(page.locator('.image-attachment img')).toBeVisible();
+
+    const tab = await page.context().newPage();
+    await tab.goto('/');
+    await unlock(tab);
+    await tab.locator('.chat-item').click();
+    await expect(tab.locator('.message-row')).toHaveCount(4);
+
+    const latest = page.locator('.message-row').last().getByRole('button', { name: 'Hide for me' });
+    page.once('dialog', dialog => dialog.dismiss());
+    await latest.click();
+    await expect(page.locator('.image-attachment img')).toBeVisible();
+    for (const [count, preview] of [[3, 'incoming'], [2, 'same text'], [1, 'same text']]) {
+        page.once('dialog', dialog => dialog.accept());
+        await latest.click();
+        for (const view of [page, tab]) {
+            await expect(view.locator('.message-row')).toHaveCount(count);
+            await expect(view.locator('.chat-item-preview')).toHaveText(preview);
+        }
+    }
+    await tab.close();
+    await expect(peer.locator('.message-row')).toHaveCount(4);
+    await unlock(page);
+    await page.locator('.chat-item').click();
+    await expect(page.locator('.message-row')).toHaveCount(1);
+    await expect(page.locator('.message-row')).toContainText('same text');
+
+    // Keep only the encrypted suppression list and force both directions
+    // through the normal relay catch-up path again.
+    const storedCount = () => page.evaluate(async () => {
+        const { db } = await import('/src/lib/storage.js');
+        return (await db.getAllMessages()).length;
+    });
+    expect(await storedCount()).toBe(4);
+    await page.evaluate(async () => {
+        const { db } = await import('/src/lib/storage.js');
+        await db.runTransaction('messages', 'readwrite', store => store.clear());
+    });
+    await unlock(page);
+    await expect.poll(storedCount).toBe(4);
+    await expect(page.locator('.chat-item-unread')).toHaveCount(0);
+    await page.locator('.chat-item').click();
+    await expect(page.locator('.message-row')).toHaveCount(1);
+    await expect(page.locator('.message-row')).toContainText('same text');
+    await peer.close();
+});
+
+test('hidden duplicate legacy rows cannot cut off visible history', async ({ page }) => {
+    await enroll(page, 'hide-history');
+    await page.evaluate(async () => {
+        const { db } = await import('/src/lib/storage.js');
+        const { deriveAtRestKey, encryptAtRest } = await import('/src/lib/crypto.js');
+        const key = await deriveAtRestKey('test passphrase', await db.getSalt('hide-history'));
+        const base = { peer: 'contact', timestamp: 1700000000000, sender: 'Me' };
+        await db.addMessage({ ...base, text: 'still here', clientMsgId: 'earlier' }, key);
+        const encrypted = await encryptAtRest(key, { sender: 'Me', text: 'duplicate', clientMsgId: 'repeat' });
+        for (let i = 0; i < 22; i++) {
+            await db.runTransaction('messages', 'readwrite', store => store.add({
+                peer: base.peer, timestamp: base.timestamp, encrypted
+            }));
+        }
+    });
+    await unlock(page);
+    await page.locator('.chat-item').click();
+    await expect(page.locator('.message-row')).toHaveCount(1);
+    page.once('dialog', dialog => dialog.accept());
+    await page.getByTitle('Hide for me').click();
+    await page.getByText('load older messages').click();
+    await expect(page.locator('.message-row')).toHaveCount(1);
+    await expect(page.locator('.message-row')).toContainText('still here');
+    await unlock(page);
+    await page.locator('.chat-item').click();
+    await expect(page.locator('.message-row')).toHaveCount(1);
+    await expect(page.locator('.message-row')).toContainText('still here');
+    await expect(page.getByText('load older messages')).toHaveCount(0);
+
+    page.once('dialog', dialog => dialog.accept());
+    await page.getByTitle('Hide for me').click();
+    await expect(page.locator('.chat-item-preview')).toHaveText('No messages');
+    await unlock(page);
+    await expect(page.locator('.chat-item-preview')).toHaveText('No messages');
+    await page.locator('.chat-item').click();
+    await expect(page.getByText('No messages to show')).toBeVisible();
+    await expect(page.getByTitle('Hide for me')).toHaveCount(0);
+});
+
+test('mobile long press asks to hide, while taps and swipes leave messages alone', async ({ browser }) => {
+    const phone = await browser.newPage({ viewport: { width: 375, height: 760 }, isMobile: true, hasTouch: true });
+    await enroll(phone, 'long-press');
+    await phone.evaluate(async () => {
+        const { db } = await import('/src/lib/storage.js');
+        const { deriveAtRestKey } = await import('/src/lib/crypto.js');
+        const key = await deriveAtRestKey('test passphrase', await db.getSalt('long-press'));
+        const base = { peer: 'contact', sender: 'contact', timestamp: Date.now() };
+        for (let i = 1; i <= 18; i++) {
+            await db.addMessage({ ...base, msgId: i, text: 'message ' + i }, key);
+        }
+        await db.addMessage({ ...base, msgId: 19, attachment: {
+            type: 'text/plain', name: 'test.txt', size: 2, data: 'data:text/plain;base64,aGk='
+        } }, key);
+    });
+    await unlock(phone);
+    await phone.locator('.chat-item').click();
+    const file = phone.locator('.file-download');
+    const text = phone.locator('.message-bubble').filter({ hasText: 'message 18' });
+    await expect(file).toBeVisible();
+    await expect(phone.getByTitle('Hide for me').last()).toHaveCSS('opacity', '0');
+    const session = await phone.context().newCDPSession(phone);
+    const touch = (type, ...touchPoints) => session.send('Input.dispatchTouchEvent', { type, touchPoints });
+    const center = async locator => {
+        const { x, y, width, height } = await locator.boundingBox();
+        return { x: x + width / 2, y: y + height / 2 };
+    };
+    const prompts = [];
+    phone.on('dialog', async dialog => {
+        prompts.push(dialog.message());
+        if (prompts.length === 1) await dialog.dismiss();
+        else await dialog.accept();
+    });
+
+    await text.tap();
+    const start = await center(text);
+    await touch('touchStart', start);
+    await touch('touchMove', { ...start, y: start.y + 55 });
+    await phone.waitForTimeout(650);
+    await touch('touchEnd');
+    expect(prompts).toHaveLength(0);
+    await file.scrollIntoViewIfNeeded();
+    await touch('touchStart', await center(file));
+    await expect.poll(() => prompts.length).toBe(1);
+    await touch('touchEnd');
+    expect(prompts[0]).toContain('Hide this message');
+    await expect(phone.getByRole('alertdialog')).toBeHidden();
+    await file.tap();
+    await expect(phone.getByRole('alertdialog')).toBeVisible();
+    await phone.getByRole('button', { name: 'Cancel' }).tap();
+
+    await touch('touchStart', await center(text));
+    await expect.poll(() => prompts.length).toBe(2);
+    await touch('touchEnd');
+    await expect(text).toHaveCount(0);
+    await expect(file).toBeVisible();
+    await phone.close();
+});

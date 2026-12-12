@@ -3,7 +3,7 @@
  * v3: at-rest encryption, peer history and outgoing message indexes
  */
 
-import { signatureKey } from './messages.js';
+import { hiddenMessageKey, signatureKey } from './messages.js';
 import { identity } from './silent.js';
 import { encryptAtRest, decryptAtRest } from './crypto.js';
 
@@ -202,7 +202,7 @@ class StorageService {
         });
     }
 
-    async getMessagesByPeer(peer, atRestKey, { limit = 100, before = Date.now() + 1e12 } = {}) {
+    async getMessagesByPeer(peer, atRestKey, { limit = 100, before = Date.now() + 1e12, hidden } = {}) {
         await this.init();
 
         // Collect records inside IDB transaction (no async inside cursor)
@@ -222,7 +222,7 @@ class StorageService {
                 }
                 // Equal timestamps are ordered by IndexedDB primary key.
                 if (!boundary || cursor.key[1] !== boundary.timestamp || cursor.primaryKey < boundary.id) {
-                    results.push(cursor.value);
+                    if (!hidden?.has(hiddenMessageKey(cursor.value))) results.push(cursor.value);
                 }
                 cursor.continue();
             };
@@ -269,22 +269,6 @@ class StorageService {
             }
         }
         console.log('[Storage] Migration complete');
-    }
-
-    async getLatestMessageByPeer(peer) {
-        return this.withTransaction('messages', 'readonly', (tx, resolve, reject) => {
-            const store = tx.objectStore('messages');
-            const index = store.index('peer_timestamp');
-            const range = IDBKeyRange.bound([peer, 0], [peer, Date.now() + 1e12], false, true);
-
-            const req = index.openCursor(range, 'prev');
-            req.onsuccess = e => {
-                const cursor = e.target.result;
-                resolve(cursor ? cursor.value : null);
-            };
-            req.onerror = () => reject(req.error);
-            tx.onabort = () => reject(tx.error || req.error || new Error('IndexedDB transaction aborted'));
-        });
     }
 
     async clearSession() {
@@ -357,7 +341,12 @@ export async function decryptStoredMessages(records, atRestKey) {
         if (!record.encrypted) return record; // legacy unencrypted
         try {
             const data = await decryptAtRest(atRestKey, record.encrypted);
-            return { ...data, peer: record.peer, timestamp: record.timestamp, msgId: record.msgId, orderId: record.orderId, id: record.id };
+            // Migrated plaintext rows may only have the client ID in the index.
+            return {
+                ...data, clientMsgId: data.clientMsgId ?? record.clientMsgId,
+                peer: record.peer, timestamp: record.timestamp, msgId: record.msgId,
+                orderId: record.orderId, id: record.id
+            };
         } catch {
             console.error('[Storage] Failed to decrypt message id:', record.id);
             return null;
@@ -367,9 +356,33 @@ export async function decryptStoredMessages(records, atRestKey) {
     return decrypted.filter(Boolean);
 }
 
-export async function loadPeerMessages(peer, atRestKey, { limit = 100, before = Date.now() + 1e12 } = {}) {
-    const records = await db.getMessagesByPeer(peer, null, { limit, before });
-    return decryptStoredMessages(records, atRestKey);
+export async function loadPeerMessages(peer, atRestKey, { limit = 100, before, hidden } = {}) {
+    let visible = [];
+    while (visible.length < limit) {
+        const remaining = limit - visible.length;
+        const records = await db.getMessagesByPeer(peer, null, { limit: remaining, before, hidden });
+        const page = await decryptStoredMessages(records, atRestKey);
+        // Older encrypted records only expose the client ID after decryption.
+        // Keep paging so a run of hidden messages never cuts off older history.
+        visible = page.filter(msg => !hidden?.has(hiddenMessageKey(msg))).concat(visible);
+        if (records.length < remaining) break;
+        before = { timestamp: records[0].timestamp, id: records[0].id };
+    }
+    return visible;
+}
+
+async function loadPeerPreview(peer, atRestKey, hidden) {
+    const options = { limit: 1, hidden };
+    let [latest] = await db.getMessagesByPeer(peer, null, options);
+    if (!latest?.encrypted) return latest;
+
+    // Only legacy rows can have a hidden client ID missing from the index.
+    if (hidden.size && latest.clientMsgId === undefined) {
+        [latest] = await loadPeerMessages(peer, atRestKey, options);
+        if (!latest) return;
+    }
+    const { id, timestamp, msgId, clientMsgId } = latest;
+    return { peer, id, timestamp, msgId, clientMsgId, encrypted: true, text: '[encrypted]' };
 }
 
 function peerPinsConfigKey(alias) {
@@ -534,6 +547,18 @@ async function decryptConfig(key, atRestKey, fallback = null) {
     return stored; // legacy plaintext
 }
 
+// Keep suppression local and independent of the sync cursor and session
+// snapshots. Serialize changes across tabs and commit before hiding the row.
+export async function hideLocalMessage(alias, atRestKey, key) {
+    if (!alias || !atRestKey) throw new Error('Unlock before hiding messages');
+    const configKey = `hiddenMessages_${alias}`;
+    await navigator.locks.request(configKey, async () => {
+        const hidden = new Set(await decryptConfig(configKey, atRestKey, []));
+        hidden.add(key);
+        await encryptConfig(configKey, [...hidden], atRestKey);
+    });
+}
+
 // Correct old arrival/device times before the timestamp index is paged. Leave
 // unmatched local rows and failed drafts alone. This never decrypts file bodies.
 async function repairMessageTimes(records, token, lookup) {
@@ -580,6 +605,7 @@ export async function loadState(atRestKey, lookupTimes) {
     try {
         const token = await decryptConfig('token', atRestKey, null);
         const lastMessageId = await db.getConfig('lastMessageId') || 0;
+        const hiddenMessages = new Set(await decryptConfig(`hiddenMessages_${alias}`, atRestKey, []));
         const unreadPeers = new Set(await decryptConfig('unreadPeers', atRestKey, []));
         const seenSigsArr = await decryptConfig('seenSignatures', atRestKey, []);
         const allRecords = await db.getAllMessages();
@@ -596,24 +622,17 @@ export async function loadState(atRestKey, lookupTimes) {
             }
         }
 
-        // Leave message bodies encrypted until the peer is opened.
         const peers = [...new Set(allRecords.map(r => r.peer))];
         const messages = {};
         const peerLastMessage = {};
-        
         for (const peer of peers) {
             messages[peer] = []; // empty placeholder for each peer
-            // Get the latest message per peer (without decrypting) to use for sidebar sorting
-            const latestRecord = await db.getLatestMessageByPeer(peer);
-            if (latestRecord) {
-                // Store encrypted message (or plaintext if unencrypted) for preview
-                peerLastMessage[peer] = latestRecord.encrypted 
-                    ? { ...latestRecord, text: '[encrypted]' }
-                    : latestRecord;
-            }
+            const preview = await loadPeerPreview(peer, atRestKey, hiddenMessages);
+            if (preview) peerLastMessage[peer] = preview;
+            else unreadPeers.delete(peer);
         }
 
-        return { alias, token, lastMessageId: allRecords.length ? lastMessageId : 0, seenSignatures, unreadPeers, messages, peerLastMessage };
+        return { alias, token, lastMessageId: allRecords.length ? lastMessageId : 0, seenSignatures, unreadPeers, hiddenMessages, messages, peerLastMessage };
     } catch (e) {
         if (e.message?.includes('decryption') || e.name === 'OperationError') {
             throw new Error('WRONG_PASSPHRASE');

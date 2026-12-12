@@ -5,7 +5,7 @@
  */
 
 import * as silent from './silent.js';
-import { signatureKey } from './messages.js';
+import { hiddenMessageKey, signatureKey } from './messages.js';
 import { SERVER_URL, WS_URL } from './config.js';
 import { showNotification, arrayBufferToBase64, resolveAttachmentMimeType } from './utils.js';
 import { isWebPushActive } from './push.js';
@@ -499,7 +499,7 @@ export async function handleIncomingMessage(msg, state, dispatch, signal) {
     const inserted = await db.addMessage(message, state.atRestKey);
     signal.throwIfAborted();
     dispatch({ type: 'ADD_SEEN_SIGNATURE', signature });
-    if (!inserted) return;
+    if (!inserted || state.hiddenMessages.has(hiddenMessageKey(message))) return;
     dispatch({ type: 'ADD_MESSAGE', peer: message.peer, message });
     if (document.hidden && !isWebPushActive() && msg.type !== SELF_SYNC_TYPE) {
         showNotification(`New message from ${message.peer}`, 'You have a new encrypted message');

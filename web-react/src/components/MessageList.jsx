@@ -197,7 +197,10 @@ function getDayLabel(timestamp) {
     return date.toLocaleDateString([], { month: 'long', day: 'numeric', year: date.getFullYear() !== today.getFullYear() ? 'numeric' : undefined });
 }
 
-export default function MessageList({ messages, currentPeer, isLoading, hasMore, onLoadOlder, onRetry }) {
+const HOLD_MS = 500;
+const MOVE_TOLERANCE = 10;
+
+export default function MessageList({ messages, currentPeer, isLoading, hasMore, onLoadOlder, onRetry, onHide }) {
     const warningRef = useRef(null);
     const [download, setDownload] = useState(null);
     const requestDownload = file => {
@@ -212,7 +215,41 @@ export default function MessageList({ messages, currentPeer, isLoading, hasMore,
     const lastClientHeight = useRef(0);
     const lastNewestKey = useRef(null);
 
+    const press = useRef(null);
+    const held = useRef(false);
+
+    const cancelPress = () => {
+        clearTimeout(press.current?.timer);
+        press.current = null;
+    };
+    useLayoutEffect(() => cancelPress, []);
+
+    const startPress = (event, message) => {
+        cancelPress();
+        if (event.touches.length !== 1 || message.status === 'sending' ||
+            event.target.closest('audio, video, .download-link, .delivery-status')) return;
+
+        const bubble = event.currentTarget;
+        const { clientX, clientY } = event.touches[0];
+        const timer = setTimeout(() => {
+            press.current = null;
+            if (!bubble.isConnected) return;
+            held.current = true;
+            onHide(message);
+        }, HOLD_MS);
+        press.current = { clientX, clientY, timer };
+    };
+
+    const movePress = event => {
+        if (!press.current) return;
+        const { clientX, clientY } = press.current;
+        const touch = event.touches[0];
+        if (event.touches.length !== 1 ||
+            Math.hypot(touch.clientX - clientX, touch.clientY - clientY) > MOVE_TOLERANCE) cancelPress();
+    };
+
     const handleScroll = event => {
+        cancelPress();
         const list = event.currentTarget;
         // A viewport shrink (e.g. mobile keyboard opening) can fire scroll
         // before ResizeObserver runs; preserve followBottom until align().
@@ -286,12 +323,12 @@ export default function MessageList({ messages, currentPeer, isLoading, hasMore,
         );
     }
 
-    if (messages.length === 0) {
+    if (messages.length === 0 && !hasMore) {
         return (
             <div className="messages-container" id="messagesContainer" ref={containerRef}>
                 <div className="empty-state" id="emptyState">
                     <div className="empty-icon">🔐</div>
-                    <p>Send your first encrypted message!</p>
+                    <p>No messages to show</p>
                 </div>
             </div>
         );
@@ -318,7 +355,24 @@ export default function MessageList({ messages, currentPeer, isLoading, hasMore,
                                 <div className="day-label">{getDayLabel(msg.timestamp)}</div>
                             )}
                             <div className={`message ${isSent ? 'sent' : 'received'}`}>
-                                <div className="message-bubble">
+                                <div className="message-bubble"
+                                    onPointerDown={() => { held.current = false; }}
+                                    onTouchStart={event => startPress(event, msg)}
+                                    onTouchMove={movePress}
+                                    onTouchEnd={cancelPress}
+                                    onTouchCancel={cancelPress}
+                                    onContextMenu={event => {
+                                        if (press.current || held.current) event.preventDefault();
+                                    }}
+                                    onClickCapture={event => {
+                                        // Releasing a held file must not also open the download dialog.
+                                        if (held.current && event.detail > 0) {
+                                            event.preventDefault();
+                                            event.stopPropagation();
+                                            held.current = false;
+                                        }
+                                    }}
+                                >
                                     {msg.attachment && (
                                         <Attachment attachment={msg.attachment} onDownload={requestDownload} />
                                     )}
@@ -338,6 +392,15 @@ export default function MessageList({ messages, currentPeer, isLoading, hasMore,
                                         </span>
                                     )}
                                 </div>
+                                {msg.status !== 'sending' && (
+                                    <button type="button" className="hide-message" title="Hide for me"
+                                        aria-label="Hide for me" onClick={() => onHide(msg)}>
+                                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                            strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <path d="M3 3l18 18M9 5.5A10 10 0 0 1 12 5c6 0 10 7 10 7s-1 2-3 4M6 7C3.5 9 2 12 2 12s4 7 10 7c1.9 0 3.6-.6 5-1.5M10 10a3 3 0 0 0 4 4" />
+                                        </svg>
+                                    </button>
+                                )}
                             </div>
                         </div>
                     );

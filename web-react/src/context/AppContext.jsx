@@ -5,9 +5,9 @@
 /* eslint-disable react-refresh/only-export-components */
 
 import { createContext, useContext, useReducer, useEffect, useLayoutEffect, useRef } from 'react';
-import { mergeMessages } from '../lib/messages.js';
+import { hiddenMessageKey, mergeMessages } from '../lib/messages.js';
 import { identity, releaseIdentity, releaseAllIdentities } from '../lib/silent.js';
-import { loadState, saveState as persistState, db, loadKeys, saveKeys, loadPeerMessages, resetUnreadablePins } from '../lib/storage.js';
+import { loadState, saveState as persistState, db, loadKeys, saveKeys, hideLocalMessage, loadPeerMessages, resetUnreadablePins } from '../lib/storage.js';
 import { registerAndLogin, refreshToken, fetchMessageTimes, pollMessages, connectWebSocket, sendWebSocketPing, sendWebSocketCommand, handleIncomingMessage } from '../lib/api.js';
 import { disablePushNotifications, enablePushNotifications, syncExistingPushSubscription } from '../lib/push.js';
 import { clearLocalMedia } from '../lib/mediaSw.js';
@@ -36,6 +36,7 @@ const initialState = {
     // UI
     currentPeer: null,
     messages: {},
+    hiddenMessages: new Set(),
     peerHistoryMeta: {},
     loadingMessagesPeer: null,
     peerLastMessage: {},  // latest message per peer for sidebar preview + sorting
@@ -134,7 +135,9 @@ function appReducer(state, action) {
             const { peer, records } = action;
             const page = records.slice(-PAGE_SIZE);
             const first = page[0];
-            const messages = mergeMessages(page, state.messages[peer] || []);
+            // A message may have been hidden while this page was decrypting.
+            const visible = page.filter(msg => !state.hiddenMessages.has(hiddenMessageKey(msg)));
+            const messages = mergeMessages(visible, state.messages[peer] || []);
             const meta = {
                 hasMore: records.length > PAGE_SIZE,
                 before: first && { timestamp: first.timestamp, id: first.id }
@@ -155,8 +158,27 @@ function appReducer(state, action) {
                 messages: { ...state.messages, [action.peer]: [] }
             };
 
+        case 'HIDE_MESSAGE': {
+            const { alias, peer, key } = action;
+            if (alias !== state.alias || state.hiddenMessages.has(key)) return state;
+            const hiddenMessages = new Set(state.hiddenMessages).add(key);
+            const messages = state.messages[peer]?.filter(msg => hiddenMessageKey(msg) !== key);
+            if (!messages) return { ...state, hiddenMessages };
+
+            const latest = state.peerLastMessage[peer];
+            const preview = latest && hiddenMessageKey(latest) === key ? messages.at(-1) : latest;
+            const unreadPeers = new Set(state.unreadPeers);
+            if (!preview) unreadPeers.delete(peer);
+            return {
+                ...state, hiddenMessages, unreadPeers,
+                messages: { ...state.messages, [peer]: messages },
+                peerLastMessage: { ...state.peerLastMessage, [peer]: preview }
+            };
+        }
+
         case 'ADD_MESSAGE': {
             const { peer, message } = action;
+            if (state.hiddenMessages.has(hiddenMessageKey(message))) return state;
             const messages = mergeMessages(state.messages[peer], [message]);
             return {
                 ...state,
@@ -207,6 +229,38 @@ export function AppProvider({ children }) {
             .catch(error => console.error('[Storage] Failed to save state:', error));
     }, [alias, token, seenSignatures, unreadPeers, currentPeer, isLoggedIn, atRestKey]);
 
+    const hideChannel = useRef(null);
+    useEffect(() => {
+        if (!alias || !atRestKey || typeof BroadcastChannel === 'undefined') return;
+        const channel = new BroadcastChannel('silentchat-hidden');
+        hideChannel.current = channel;
+        channel.onmessage = ({ data }) => {
+            if (data?.alias === alias) dispatch({ type: 'HIDE_MESSAGE', alias, peer: data.peer, key: data.key });
+        };
+        return () => {
+            hideChannel.current = null;
+            channel.close();
+        };
+    }, [alias, atRestKey]);
+
+    const hideMessage = async (message) => {
+        if (!window.confirm(
+            'Hide this message in this browser? There is no undo.\n\n' +
+            'Other people and devices keep their copies. Signing out clears this preference, so the message may reappear.'
+        )) return;
+        const key = hiddenMessageKey(message);
+        try {
+            await hideLocalMessage(alias, atRestKey, key);
+        } catch {
+            alert('Could not hide this message. Please try again.');
+            return;
+        }
+        if (stateRef.current.atRestKey !== atRestKey) return;
+        const action = { type: 'HIDE_MESSAGE', alias, peer: message.peer, key };
+        dispatch(action);
+        hideChannel.current?.postMessage(action);
+    };
+
     // Live messages can populate a peer before the first history read.
     // Only a completed page establishes that history has been loaded.
     const historyLoaded = !!state.peerHistoryMeta[currentPeer];
@@ -214,7 +268,7 @@ export function AppProvider({ children }) {
         if (!isLoggedIn || !atRestKey || !currentPeer || historyLoaded) return;
         let cancelled = false;
         dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer: currentPeer });
-        loadPeerMessages(currentPeer, atRestKey, { limit: PAGE_SIZE + 1 })
+        loadPeerMessages(currentPeer, atRestKey, { limit: PAGE_SIZE + 1, hidden: state.hiddenMessages })
             .then(records => {
                 if (!cancelled) dispatch({ type: 'HISTORY_PAGE', peer: currentPeer, records });
             })
@@ -224,7 +278,7 @@ export function AppProvider({ children }) {
                 dispatch({ type: 'SET_LOADING_MESSAGES_PEER', peer: null });
             });
         return () => { cancelled = true; };
-    }, [currentPeer, atRestKey, isLoggedIn, historyLoaded]);
+    }, [currentPeer, atRestKey, isLoggedIn, historyLoaded, state.hiddenMessages]);
 
     const loadOlderMessages = async (peer) => {
         const meta = state.peerHistoryMeta[peer];
@@ -234,6 +288,7 @@ export function AppProvider({ children }) {
         try {
             const records = await loadPeerMessages(peer, atRestKey, {
                 limit: PAGE_SIZE + 1,
+                hidden: state.hiddenMessages,
                 before: meta.before
             });
             if (stateRef.current.atRestKey === atRestKey) dispatch({ type: 'HISTORY_PAGE', peer, records });
@@ -713,6 +768,7 @@ export function AppProvider({ children }) {
         exportIdentity,
         importIdentity,
         loadOlderMessages,
+        hideMessage,
         togglePushNotifications,
     };
 

@@ -10,7 +10,7 @@ import MessageInput from './MessageInput';
 import { fetchPeerKey, sendOutgoing } from '../lib/api.js';
 
 export default function ChatScreen() {
-    const { state, dispatch, logout, recoverPins, exportIdentity, loadOlderMessages, togglePushNotifications } = useApp();
+    const { state, dispatch, logout, recoverPins, exportIdentity, loadOlderMessages, hideMessage, togglePushNotifications } = useApp();
     const [sidebarOpen, setSidebarOpen] = useState(true);
 
     const screenRef = useRef(null);
@@ -121,6 +121,7 @@ export default function ChatScreen() {
 
                     <MessageList
                         key={state.currentPeer}
+                        onHide={hideMessage}
                         onRetry={message => sendOutgoing(message, state, dispatch)}
                         messages={state.currentPeer ? state.messages[state.currentPeer] || [] : []}
                         currentPeer={state.currentPeer}

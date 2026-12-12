@@ -11,9 +11,15 @@ export async function signatureKey(signature) {
 // A local send and its encrypted self-copy have different database IDs.
 // The client ID survives both paths, including older encrypted history.
 export function messageKey(message) {
-    if (message.sender === 'Me' && message.clientMsgId) return `client:${message.clientMsgId}`;
+    if ((message.sender === 'Me' || message.encrypted) && message.clientMsgId) return `client:${message.clientMsgId}`;
     if (message.msgId != null) return `msg:${message.msgId}`;
     return `local:${message.id}`;
+}
+
+// The same client ID can exist in two chats. Use the same identity as the
+// history merge so local sends and their encrypted self-copies stay hidden.
+export function hiddenMessageKey(message) {
+    return JSON.stringify([message.peer, messageKey(message)]);
 }
 
 export function mergeMessages(existing = [], incoming) {

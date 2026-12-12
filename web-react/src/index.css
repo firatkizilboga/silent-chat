@@ -1066,10 +1066,54 @@ input, textarea {
 }
 
 .message {
+    position: relative;
     display: flex;
     flex-direction: column;
     max-width: 75%;
     animation: messageIn 0.2s ease-out;
+}
+
+.hide-message {
+    position: absolute;
+    bottom: 0;
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    background: transparent;
+    border: 0;
+    border-radius: var(--radius-md);
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.message.sent .hide-message { right: 100%; }
+.message.received .hide-message { left: 100%; }
+
+.hide-message:hover,
+.hide-message:focus-visible {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .message-row:not(:hover):not(:focus-within) .hide-message {
+        opacity: 0;
+    }
+}
+
+@media (hover: none), (pointer: coarse) {
+    .hide-message:not(:focus-visible) {
+        opacity: 0;
+        pointer-events: none;
+    }
+
+    /* Let a hold reach the app without an iOS callout or text selection. */
+    .message-bubble {
+        -webkit-touch-callout: none;
+        -webkit-user-select: none;
+        user-select: none;
+    }
 }
 
 @keyframes messageIn {
