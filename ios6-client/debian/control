@@ -1,0 +1,8 @@
+Package: com.silentchat.ios6
+Name: SilentChat
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Post-quantum E2EE SilentChat client (ML-KEM-768 + X25519 + SLH-DSA-128f + OpenSSL 3.5 TLS 1.3) and zero-knowledge RTC wake daemon for iOS 6.
+Maintainer: SilentChat
+Author: SilentChat
+Section: Networking

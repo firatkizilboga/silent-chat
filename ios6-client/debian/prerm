@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+launchctl unload -w /Library/LaunchDaemons/com.silentchat.daemon.plist 2>/dev/null || true
+su mobile -c uicache 2>/dev/null || true
+exit 0
