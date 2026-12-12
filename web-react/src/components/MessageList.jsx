@@ -187,12 +187,22 @@ function Attachment({ attachment, onDownload }) {
     );
 }
 
+function getDayLabel(timestamp) {
+    const date = new Date(timestamp);
+    const today = new Date();
+    const yesterday = new Date();
+    yesterday.setDate(today.getDate() - 1);
+    if (date.toDateString() === today.toDateString()) return 'Today';
+    if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
+    return date.toLocaleDateString([], { month: 'long', day: 'numeric', year: date.getFullYear() !== today.getFullYear() ? 'numeric' : undefined });
+}
+
 export default function MessageList({ messages, currentPeer, isLoading, hasMore, onLoadOlder, onRetry }) {
     const warningRef = useRef(null);
     const [download, setDownload] = useState(null);
     const requestDownload = file => {
         setDownload(file);
-        warningRef.current.showModal();
+        warningRef.current?.showModal();
     };
 
     const containerRef = useRef(null);
@@ -287,16 +297,6 @@ export default function MessageList({ messages, currentPeer, isLoading, hasMore,
         );
     }
 
-    const getDayLabel = (timestamp) => {
-        const date = new Date(timestamp);
-        const today = new Date();
-        const yesterday = new Date();
-        yesterday.setDate(today.getDate() - 1);
-        if (date.toDateString() === today.toDateString()) return 'Today';
-        if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
-        return date.toLocaleDateString([], { month: 'long', day: 'numeric', year: date.getFullYear() !== today.getFullYear() ? 'numeric' : undefined });
-    };
-
     return (
         <div className="messages-container" id="messagesContainer" ref={containerRef} onScroll={handleScroll}>
             <div className="message-stack" ref={contentRef}>
@@ -352,12 +352,12 @@ export default function MessageList({ messages, currentPeer, isLoading, hasMore,
                     anyone with access to that folder could read the file.
                 </p>
                 <div>
-                    <button type="button" className="btn btn-primary" onClick={() => warningRef.current.close()}>
+                    <button type="button" className="btn btn-primary" onClick={() => warningRef.current?.close()}>
                         Cancel
                     </button>
                     {download && (
                         <a className="btn btn-secondary" href={download.url} download={download.name}
-                            onClick={() => warningRef.current.close()}>
+                            onClick={() => warningRef.current?.close()}>
                             Download anyway
                         </a>
                     )}

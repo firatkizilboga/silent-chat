@@ -19,7 +19,6 @@ from app.services.security import get_current_user, get_user_from_token
 from app.db import db
 from app.services.websockets import manager
 from app.services.webpush import schedule_push_to_user
-from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 

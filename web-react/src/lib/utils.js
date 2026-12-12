@@ -20,12 +20,6 @@ export function base64ToArrayBuffer(base64) {
     return bytes.buffer;
 }
 
-export function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
-
 export function formatFileSize(bytes) {
     if (bytes < 1024) return bytes + ' B';
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
@@ -122,26 +116,6 @@ export function dataUrlToBlob(dataUrl, fallbackType = 'application/octet-stream'
     } catch {
         return null;
     }
-}
-
-export async function fileToBase64(file) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-    });
-}
-
-export function requestNotificationPermission() {
-    if (!("Notification" in window)) return;
-    if (Notification.permission === "granted") return;
-
-    Notification.requestPermission().then(permission => {
-        if (permission === "granted") {
-            console.log("Notification permission granted");
-        }
-    });
 }
 
 export function showNotification(title, body) {

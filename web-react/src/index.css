@@ -1086,11 +1086,13 @@ input, textarea {
 
 .message.sent {
     align-self: flex-end;
+    align-items: flex-end;
     margin-left: auto;
 }
 
 .message.received {
     align-self: flex-start;
+    align-items: flex-start;
 }
 
 .message-bubble {
@@ -1250,11 +1252,15 @@ button.delivery-status {
     position: relative;
 }
 
+.message:has(.image-attachment) {
+    max-width: min(75%, 380px);
+}
+
 .message-bubble:has(.image-attachment) {
     padding: 0;
     overflow: hidden;
     min-width: 104px;
-    max-width: min(100%, 380px);
+    max-width: 100%;
 }
 
 .message-attachment img {
@@ -1512,6 +1518,10 @@ button.delivery-status {
 
     .message {
         max-width: 85%;
+    }
+
+    .message:has(.image-attachment) {
+        max-width: min(85%, 380px);
     }
 
     .login-card {

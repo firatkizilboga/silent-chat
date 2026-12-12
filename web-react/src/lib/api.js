@@ -1,12 +1,12 @@
-import * as silent from './silent.js';
 /**
  * SilentChat - API Functions
  * Server communication with AbortController support
  * Updated for ID-based polling and FILE message type
  */
 
+import * as silent from './silent.js';
 import { signatureKey } from './messages.js';
-import { SERVER_URL } from './config.js';
+import { SERVER_URL, WS_URL } from './config.js';
 import { showNotification, arrayBufferToBase64, resolveAttachmentMimeType } from './utils.js';
 import { isWebPushActive } from './push.js';
 import { db, loadKeys, getPinnedPeerKeyFingerprint, pinPeerKeyFingerprint } from './storage.js';
@@ -509,8 +509,6 @@ export async function handleIncomingMessage(msg, state, dispatch, signal) {
 // ========================================
 // WebSocket Connection
 // ========================================
-import { WS_URL } from './config.js';
-
 export function connectWebSocket(token, onMessage, onError, onClose) {
     const ws = new WebSocket(`${WS_URL}/ws?token=${token}`);
 

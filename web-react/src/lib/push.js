@@ -4,7 +4,7 @@
  * Works across desktop browsers, Android, and iOS 16.4+ Home Screen PWAs.
  */
 
-import { apiRequest, refreshToken } from './api.js';
+import { apiRequest } from './api.js';
 import { getServiceWorkerRegistration } from './mediaSw.js';
 
 const AUTO_PUSH_KEY = 'silentchat_auto_push';
@@ -14,7 +14,7 @@ export function isWebPushActive() {
     return webPushSubscribed;
 }
 
-export function shouldAutoResubscribePush() {
+function shouldAutoResubscribePush() {
     try {
         return localStorage.getItem(AUTO_PUSH_KEY) === '1';
     } catch {
@@ -22,7 +22,7 @@ export function shouldAutoResubscribePush() {
     }
 }
 
-export function setAutoResubscribePush(enabled) {
+function setAutoResubscribePush(enabled) {
     try {
         if (enabled) {
             localStorage.setItem(AUTO_PUSH_KEY, '1');
@@ -71,7 +71,7 @@ export function isIosNonStandalone() {
 
 function buildRefreshContext(state, dispatch) {
     if (!state?.alias || !state?.keyPair || !dispatch) return null;
-    return { alias: state.alias, keyPair: state.keyPair, dispatch, refreshToken };
+    return { alias: state.alias, keyPair: state.keyPair, dispatch };
 }
 
 async function authedPushRequest(endpoint, body, state, dispatch) {

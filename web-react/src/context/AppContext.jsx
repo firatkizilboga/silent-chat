@@ -1,5 +1,3 @@
-import { mergeMessages } from '../lib/messages.js';
-import { identity, releaseIdentity, releaseAllIdentities } from '../lib/silent.js';
 /**
  * SilentChat - App Context
  * Global state management with React Context + useReducer
@@ -7,6 +5,8 @@ import { identity, releaseIdentity, releaseAllIdentities } from '../lib/silent.j
 /* eslint-disable react-refresh/only-export-components */
 
 import { createContext, useContext, useReducer, useEffect, useLayoutEffect, useRef } from 'react';
+import { mergeMessages } from '../lib/messages.js';
+import { identity, releaseIdentity, releaseAllIdentities } from '../lib/silent.js';
 import { loadState, saveState as persistState, db, loadKeys, saveKeys, loadPeerMessages, resetUnreadablePins } from '../lib/storage.js';
 import { registerAndLogin, refreshToken, fetchMessageTimes, pollMessages, connectWebSocket, sendWebSocketPing, sendWebSocketCommand, handleIncomingMessage } from '../lib/api.js';
 import { disablePushNotifications, enablePushNotifications, syncExistingPushSubscription } from '../lib/push.js';

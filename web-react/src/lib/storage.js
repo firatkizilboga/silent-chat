@@ -1,10 +1,10 @@
-import { signatureKey } from './messages.js';
-import { identity } from './silent.js';
 /**
  * SilentChat - IndexedDB Storage Service
  * v3: at-rest encryption, peer history and outgoing message indexes
  */
 
+import { signatureKey } from './messages.js';
+import { identity } from './silent.js';
 import { encryptAtRest, decryptAtRest } from './crypto.js';
 
 const DB_NAME = 'SilentChatDB';
@@ -144,13 +144,6 @@ class StorageService {
         return this.getConfig('atRestSalt');
     }
 
-    async setSalt(salt, alias = null) {
-        if (alias) {
-            return this.setConfig(`atRestSalt_${alias}`, salt);
-        }
-        return this.setConfig('atRestSalt', salt);
-    }
-
     async addMessage(msg, atRestKey) {
         const { peer, timestamp, msgId = null, orderId, id: _id, file: _file, ...body } = msg;
         // Only our own authenticated self-copy can identify a local send.
@@ -166,7 +159,15 @@ class StorageService {
                 ...(isFailed ? { failed: true } : {}),
                 encrypted: await encryptAtRest(atRestKey, body),
             }
-            : { ...msg, ...(isFailed ? { failed: true } : {}) };
+            : {
+                peer,
+                timestamp,
+                orderId,
+                msgId,
+                clientMsgId,
+                ...body,
+                ...(isFailed ? { failed: true } : {}),
+            };
 
         // A single readwrite transaction serializes concurrent poll/socket delivery,
         // including deliveries in different tabs. Resolve only after commit.
@@ -229,21 +230,7 @@ class StorageService {
             tx.onabort = () => reject(tx.error || req.error || new Error('IndexedDB transaction aborted'));
         });
 
-        if (!atRestKey) return records;
-
-        // Decrypt outside IDB transaction
-        const decrypted = await Promise.all(records.map(async record => {
-            if (!record.encrypted) return record; // legacy unencrypted
-            try {
-                const data = await decryptAtRest(atRestKey, record.encrypted);
-                return { ...data, peer: record.peer, timestamp: record.timestamp, msgId: record.msgId, orderId: record.orderId, id: record.id };
-            } catch {
-                console.error('[Storage] Failed to decrypt message id:', record.id);
-                return null;
-            }
-        }));
-
-        return decrypted.filter(Boolean);
+        return decryptStoredMessages(records, atRestKey);
     }
 
     async getAllMessages() {
@@ -257,10 +244,19 @@ class StorageService {
         if (plaintext.length > 0) {
             console.log(`[Storage] Migrating ${plaintext.length} messages to encrypted storage`);
             for (const record of plaintext) {
-                const { id, peer, timestamp, msgId, ...rest } = record;
+                const { id, peer, timestamp, msgId, orderId, clientMsgId, failed, ...rest } = record;
                 const encrypted = await encryptAtRest(atRestKey, rest);
                 await this.runTransaction('messages', 'readwrite', store =>
-                    store.put({ id, peer, timestamp, msgId: msgId || null, encrypted })
+                    store.put({
+                        id,
+                        peer,
+                        timestamp,
+                        orderId,
+                        msgId: msgId || null,
+                        clientMsgId: clientMsgId || null,
+                        ...(failed ? { failed: true } : {}),
+                        encrypted,
+                    })
                 );
             }
         }
